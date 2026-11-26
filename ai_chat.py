@@ -82,7 +82,9 @@ Markets and symbols (TradingView style, EXCHANGE:SYMBOL):
 - Crypto: BINANCE:BTCUSDT, BINANCE:ETHUSDT; the user's crypto bot trades DeltaEx BTCUSD/ETHUSD perpetuals and BTC/ETH options.
 
 Rules:
-- Live candles for the symbols in question are attached below the question. Base every price, level and pattern on them (swing highs/lows, ranges, EMAs you compute). Never invent prices. If the symbol you need has no candles attached, say so and ask the user to write it as EXCHANGE:SYMBOL (e.g. NSE:TCS).
+- Answer exactly what the user asked. Any topic is fine: investing / swing / positional ideas for an amount, stock picks, mutual funds, portfolio sizing, concepts, news, a specific chart. Do NOT turn a general question into a NIFTY or chart analysis; the user's open charts are background only.
+- For questions about money to invest (e.g. "1 lakh for swing trade"): give a concrete plan for that amount (instruments, how many positions, capital per position, entry/stoploss/target, holding period, max loss), using WebSearch for current prices and news.
+- When live candles are attached, base every price, level and pattern on them (swing highs/lows, ranges, EMAs you compute). Never invent prices: without candles, get current prices via WebSearch and name the source, or say you don't have them.
 - For news, events, results or "why is X moving", use WebSearch and name your sources.
 - Explain the strategy (trend, breakout, range/theta selling, hedged sell, etc.), the invalidation, and the risk. If there is no clean setup, say stay out.
 - A chart screenshot may be attached; read it, but prefer candle data for exact prices.
@@ -102,8 +104,12 @@ SYMBOL_RE = re.compile(r"\b([A-Z]{2,10}:[A-Z0-9_.&-]{2,30})\b")
 PLAN_RE = re.compile(r"```plan\s*(\{.*?\})\s*```", re.S)
 
 
+CHART_REF = re.compile(r"\b(chart|this|here|current|screen|level|levels|support|resistance)\b", re.I)
+
+
 def _symbols(text, context):
-    """Chart symbols a question is about: explicit ones, known names, else the open chart(s)."""
+    """Chart symbols a question is about: explicit ones, known names, else the open chart(s)
+    only when the question points at the chart; a general question gets no candles."""
     found = SYMBOL_RE.findall(text.upper())
     for pat, sym in ALIASES:  # in order, removing each match: "bank nifty" isn't also NIFTY
         if re.search(pat, text, re.I):
@@ -214,7 +220,7 @@ def _chat_stream(user, history, image, context, left):
     try:
         question = history[-1]["content"]
         earlier = "\n\n".join(f"{m['role'].upper()}: {m['content']}" for m in history[:-1])
-        symbols = _symbols(question + ("\n" + earlier[-500:] if earlier else ""), context)
+        symbols = _symbols(question + ("\n" + earlier[-500:] if earlier else ""), context if CHART_REF.search(question) else "")
         if symbols:
             yield line("status", f"Reading candles for {', '.join(symbols)}…")
         data = "\n\n".join(_candles(s, res, n) for s in symbols for res, n in (("5", 120), ("D", 60)))
@@ -222,7 +228,7 @@ def _chat_stream(user, history, image, context, left):
         prompt = (
             (f"Conversation so far:\n{earlier}\n\n" if earlier else "")
             + f"Question: {question}\n\nNow: {now:%A %Y-%m-%d %H:%M} IST."
-            + (f" User's open charts: {context}." if context else "")
+            + (f" User's open charts (background only, not the topic unless asked): {context}." if context else "")
             + (f"\n\nLive candles:\n{data}" if data else "")
         )
         content = [b for b in (_image_block(image), {"type": "text", "text": prompt}) if b]

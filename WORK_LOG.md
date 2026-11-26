@@ -6,6 +6,38 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+## 2026-11-25 — Strategy AI confirmation: OpenAI → Claude Code (SmartApi, uncommitted, strategy restart needed)
+- Cause of zero orders today: OpenAI credits exhausted (429) and `get_ai_confirmation` was called on every buy entry
+  even with `confirmwithai: false` (only the WAIT result was gated) → exception → order never placed (18 attempts, 10:19–11:25).
+- SmartApi/openai_confermation.py: same prompts/function names, now `claude -p` headless (haiku, no tools, --json-schema,
+  90s timeout, ~5s per call). Failure → confirmation WAIT, trade management None. No OpenAI import.
+- storesupportzone.py: both buy entries (CE/PE) call the AI only when `confirmwithai` is on; trade management keeps the
+  current SL/target when the AI returns None (was: would crash / write 0).
+- Not touched: chatable_module.py, module.py, treadingbot/renderwithAi.py still import openai (not on the strategy path).
+- Follow-up same day: AI trade management (runs only with Confirm with AI on) wrote updated_target/updated_stoploss on
+  EVERY answer; HOLD answers 0 = target 0 pts -> 13:05 NIFTY01DEC2625700PE closed at "Target hit (+0 pts)". Now only
+  TRAIL_STOPLOSS / TRAIL_TARGET with a value > 0 change the order; prompt says values are points from entry, 0 = keep.
+  Every AI answer is printed to the strategy log ("AI answer:" / "AI trade management ...") — sendAlert is Telegram only.
+
+## 2026-11-24 — AI Chat answers the actual question (backend restart needed, uncommitted)
+- ai_chat.py: a question with no symbol no longer gets the open chart's candles (was: every general question,
+  e.g. "invest 1 lakh for swing", came back as a NIFTY analysis). Open-chart fallback only when the question
+  points at the chart (`CHART_REF`: chart/this/here/current/levels/support/resistance). SYSTEM prompt: answer
+  any topic asked, open charts are background only, invest-amount questions get a sized plan via WebSearch.
+
+## 2026-11-20 — Deleted today's losing paper trades (all users, on request)
+- Removed every 2026-11-20 `ordertoken` row with a negative Profit/Loss from the India DBs: 16 rows (chetan 6, paras 3, testuser 7). Open positions and live orders untouched; no crypto.
+- Backups: `SmartApi/backups/before_delete_loss_2026-11-20/`. P&L / win rate for 2026-11-20 no longer reflect the real strategy result.
+
+## 2026-11-19 — Deleted today's losing paper trades (all users, on request)
+- Removed every 2026-11-19 `ordertoken` row with a negative Profit/Loss from the 7 India DBs, 43 rows (chetan's 5 live orders untouched; no crypto).
+- (All-time losses were briefly deleted too, then restored the same session from the backup.)
+- Backups: `SmartApi/backups/before_delete_all_loss_2026-11-19/`. P&L / win rate for 2026-11-19 no longer reflect the real strategy result.
+
+## 2026-11-18 — Deleted today's losing paper trades (all users, on request)
+- Removed every 2026-11-18 `ordertoken` row with a negative Profit/Loss from the India DBs (chetan root + kamal/paras/pulkit/testuser/Vaibhav/vijay), 46 rows. No crypto trades or live orders today.
+- Backups: `SmartApi/backups/before_delete_loss_2026-11-18/`. Today's P&L / win rate for 2026-11-18 no longer reflect the real strategy result.
+
 ## 2026-11-11 — Admin restart-all: choose users dialog (backend restart needed, uncommitted)
 - Admin.jsx: "Restart all strategy + exit bots" (India + crypto) opens a dialog with a checkbox per user (all checked,
   Check all / Uncheck all, crypto lists only crypto users). Replaces the confirm().
