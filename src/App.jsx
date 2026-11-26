@@ -10,6 +10,7 @@ import AiChatTab from './AiChatTab'
 import AdminLogs from './AdminLogs'
 import Analysis from './Analysis'
 import MarketAnalysis from './MarketAnalysis'
+import StrategyBuilder from './StrategyBuilder'
 import Notifications from './Notifications'
 import OrderBook from './OrderBook'
 import FailedOrders from './FailedOrders'
@@ -24,7 +25,7 @@ const LAYOUTS = {
 // One glyph per tab so the bar can be scanned at a glance (plain unicode, no icon library).
 const TAB_ICONS = {
   charts: '📈', trading: '🤖', 'crypto-charts': '🪙', 'crypto-trading': '⚡', orderbook: '📒', 'failed-orders': '⛔',
-  notifications: '🔔', alerts: '🚨', 'market-analysis': '🧭', 'ai-chat': '💬', broker: '🏦', admin: '🛡️', logs: '📜',
+  notifications: '🔔', alerts: '🚨', 'market-analysis': '🧭', 'ai-chat': '💬', strategies: '🧩', broker: '🏦', admin: '🛡️', logs: '📜',
   'all-notifications': '📣', analysis: '🇮🇳', 'crypto-analysis': '📊',
 }
 const TABS = [
@@ -38,6 +39,7 @@ const TABS = [
   { id: 'alerts', label: 'Alerts' },
   { id: 'market-analysis', label: 'Market Analysis' },
   { id: 'ai-chat', label: 'AI Chat' },
+  { id: 'strategies', label: 'My Strategies' },
   { id: 'broker', label: 'Broker Account' },
 ]
 
@@ -211,10 +213,11 @@ export default function App() {
       const ctx = paneCharts.flatMap((pc) => Object.values(pc || {})).filter((c) => c?.symbol).map((c) => `${c.symbol} ${c.interval}`)
       return <div style={{ flex: 1, minHeight: 0 }}><AiChatTab chartContext={[...new Set(ctx)].join(', ')} onViewOnChart={viewOnChart} /></div>
     }
+    if (v === 'strategies') return <div style={{ flex: 1, minHeight: 0 }}><StrategyBuilder key={actingAs} isAdmin={isAdmin && !actingAs} onViewOnChart={viewOnChart} /></div>
     if (v === 'orderbook') return <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}><OrderBook /></div>
     if (v === 'broker') return <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}><BrokerAccount /></div>
     if (v === 'failed-orders') return <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}><FailedOrders /></div>
-    if (v === 'trading' || v === 'crypto-trading') return <div style={{ flex: 1, minHeight: 0 }}><TradingPanel key={market} market={market} onViewOnChart={viewOnChart} /></div>
+    if (v === 'trading' || v === 'crypto-trading') return <div style={{ flex: 1, minHeight: 0 }}><TradingPanel key={market} market={market} onViewOnChart={viewOnChart} onOpenStrategies={() => setView('strategies')} /></div>
     return (
       <div style={{ flex: 1, minHeight: 0 }}><Chart
         key={`${market}-${i}-${layoutVersion}`}
@@ -262,7 +265,7 @@ export default function App() {
           }
           return <>
             <nav className="tab-group" aria-label="Main">
-              {['charts', 'trading', 'crypto-charts', 'crypto-trading', 'market-analysis', 'ai-chat'].map(tabBtn)}
+              {['charts', 'trading', 'crypto-charts', 'crypto-trading', 'market-analysis', 'ai-chat', 'strategies'].map(tabBtn)}
               {group('orders', '📒', 'Orders', ['orderbook', 'failed-orders', 'notifications', 'alerts'])}
               {group('reports', '📊', 'Reports', ['analysis', 'crypto-analysis'])}
               {group('admin', '🛡️', 'Admin', ['admin', 'logs', 'all-notifications'])}

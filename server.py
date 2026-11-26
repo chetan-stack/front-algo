@@ -313,6 +313,7 @@ LOG_BOTS = {
     "crypto_webview": (CRYPTO_DIR, "webviewdataapi"),
     "crypto_strategy": (CRYPTO_DIR, "stetergy"),
     "crypto_exit": (CRYPTO_DIR, "stetergy_exit"),
+    "custom_strategy": (SMARTAPI_DIR, "custom_strategy"),  # My Strategies paper engine (strategy_engine.py), one log per user
 }
 # "error" with a negative lookahead for "code" so AngelOne's routine
 # {'errorcode': ''} success-response field doesn't get flagged as an error.
@@ -345,6 +346,8 @@ def _log_candidates(username, bot):
     # base_dir, so its .name is "SmartApi" (india) or "crypto" (crypto) rather
     # than "chetan". Resolve the same way _start_bot_process's caller does so
     # this always matches the file that's actually on disk.
+    if bot == "custom_strategy":  # written by the backend's own engine thread, named by username
+        return [log_dir / f"{username}_custom_strategy.log"]
     account_dir_name = _managed_account_dir(base_dir, username).name
     # {script}.log (no prefix) is a legacy path from before _start_bot_process
     # existed, kept as a last-resort fallback.
@@ -1736,6 +1739,11 @@ def telegram_alert(payload: dict = Body(...), user=Depends(get_effective_user)):
 
 
 app.include_router(claude_ai.router)  # the "AI Chat" tab
+
+import strategy_builder  # "My Strategies" tab: plain-words strategy -> validated spec
+app.include_router(strategy_builder.make_router(
+    str(SMARTAPI_DIR), get_effective_user, india_ltp=lambda exch, sym, tok: rest_ltp(exch, sym, tok)["ltp"],
+    india_candles=live_feed.get_historical_candles, scrip_rows=live_feed._fetch_scrip_master))
 
 import tts  # human-sounding voice for AI Chat (Kokoro, local)
 app.include_router(tts.router)

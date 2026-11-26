@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useRef, useState } from 'react'
 import { apiFetch } from './api'
+import StrategyTrades from './StrategyTrades'
 import { configPayload } from './tradingConfig'
 import { chartTarget } from './chartTarget'
 import { fmtPnl, parseProfit } from './pnl'
@@ -58,7 +59,7 @@ function MonthCalendar({ month, breakdown, fmt }) {
   )
 }
 
-export default function TradingPanel({ onViewOnChart, market = 'india' }) {
+export default function TradingPanel({ onViewOnChart, market = 'india', onOpenStrategies }) {
   const prefix = market === 'crypto' ? '/api/crypto/trading' : '/api/trading'
   const [data, setData] = useState(null)
   const alerts = useAlerts()
@@ -846,6 +847,8 @@ export default function TradingPanel({ onViewOnChart, market = 'india' }) {
           </div>
         </div>
       )}
+
+      <StrategyTrades market={market} onViewOnChart={onViewOnChart} onOpenStrategies={onOpenStrategies} />
 
       {!brokerMode && data.storeorder?.length > 0 && (
         <div style={box}>

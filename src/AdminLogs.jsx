@@ -9,6 +9,7 @@ const LOG_BOTS = [
   { key: 'crypto_webview', label: 'Crypto dashboard', crypto: true },
   { key: 'crypto_strategy', label: 'Crypto strategy', crypto: true },
   { key: 'crypto_exit', label: 'Crypto exit', crypto: true },
+  { key: 'custom_strategy', label: 'My Strategies (paper)' },
 ]
 const ERROR_RE = /traceback|error(?!code)|exception|critical/i
 

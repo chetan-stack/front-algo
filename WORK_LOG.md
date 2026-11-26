@@ -6,6 +6,44 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+## 2026-11-26 — "My Strategies" tab: AI strategy builder + backtest + paper run (branch `custom_strategy`, worktrees in ~/custom_strategy/, uncommitted)
+- User describes a strategy in plain words; Claude fills a strategy SPEC (never code); custom_spec.validate() (plain code)
+  decides if it is complete/safe (on chat, save, start, backtest). Supported: NIFTY/BANKNIFTY/SENSEX options, BTC/ETH
+  options/futures, XAUT (gold) futures. SL always required; India entries 09:15-15:00, square-off 15:10; India rules
+  can't use volume/VWAP (index candles have none).
+- strategy_engine.py: indicators (EMA/SMA/RSI/ADX/ATR/MACD/Supertrend/BB/VWAP/ORB/prev-day/swing S-R), signals, SL/target/
+  trailing, backtest, and ONE paper engine thread in the backend for all users (file lock
+  SmartApi/.custom_strategy_engine.lock: a second backend copy stays idle, never double-trades). Data: shared AngelOne
+  session (rest_ltp, get_historical_candles, scrip master: nearest expiry, lot size) + DeltaEx public API. No broker login
+  per user, no new process. Storage: SmartApi/custom_strategy.db (strategies + trades, by username — NOT the account dir:
+  _managed_account_dir falls back to chetan's root for users without a dir).
+- Backtest: India 5m = 20 days etc. (BACKTEST_DAYS). Option P&L is ESTIMATED (premium modelled from the index move, delta
+  only — past option prices aren't available); futures exact. Stop is checked before target inside a candle.
+- Paper run: acts only on a NEW closed candle after Start (never an old signal); max 5 strategies / 3 running per user;
+  Stop closes the open paper trade at market; delete refused while running; edits apply to new entries only.
+- strategy_builder.py routes: POST /api/strategy/chat, GET/POST /api/strategy, DELETE /api/strategy/{id},
+  POST /api/strategy/{id}/start|stop, GET /api/strategy/{id}/trades, POST /api/strategy/backtest. server.py: 4 lines.
+- src/StrategyBuilder.jsx + "My Strategies" main tab: chat, preview + "Backtest first", per-strategy Run (paper) / Stop /
+  Backtest / Trades / Edit / Delete, live note + open trade P&L (polls every 10s while one runs).
+- Visibility: engine writes SmartApi/logs/<user>_custom_strategy.log ("[time] [name #id] ...": every candle checked,
+  "PAPER order ENTRY/EXIT ...", ERROR once per new error) -> Notifications / All Notifications (LOG_BOTS
+  "custom_strategy") and Admin -> Logs "My Strategies (paper)". Trading / Crypto Trading tabs: StrategyTrades.jsx box
+  (strategies + open/today trades, View chart, Exit -> POST /api/strategy/trades/{id}/exit, engine closes within ~5s).
+  My Strategies tab: per-strategy Log, View chart / Exit on the open trade, admin "All users' strategies" (Stop, Log,
+  Chart via act-as per request). Routes: GET /api/strategy/{id}/log, GET /api/strategy/today?market=,
+  GET /api/admin/strategies.
+- 30-min live check (2 strategies, NIFTY 1m option + XAUT 5m future): every candle evaluated 2-10s after close.
+  Fixed from it: (1) candle refetch backoff 4s->30s when AngelOne hasn't published the new candle (was every 4s);
+  (2) the still-forming candle was cached and later treated as closed -> every other 1m candle was judged on its
+  first seconds. Now dropped at fetch time (test_forming_candle_never_cached). Lag WARNING logged if candles run late.
+  Open: the TEST backend is a separate process with its own AngelOne session, so its candle calls aren't throttled
+  together with the live backend's (live_feed._candle_call gap is per process) -> occasional "access rate" for both.
+  Goes away once merged into the live backend.
+- Tests: test_custom_strategy.py (offline, all pass); real e2e on the test backend (:4011): NIFTY + BTC backtests, BTC
+  futures and NIFTY01DEC2626000CE paper entries/stop with live prices.
+- Before merging: revert the TEST-ONLY API line in src/api.js, remove the users.db/.env symlinks in the worktree, stop the
+  test backend (:4011) and test vite (:5174) — the test backend holds the engine lock.
+
 ## 2026-11-25 — Strategy AI confirmation: OpenAI → Claude Code (SmartApi, uncommitted, strategy restart needed)
 - Cause of zero orders today: OpenAI credits exhausted (429) and `get_ai_confirmation` was called on every buy entry
   even with `confirmwithai: false` (only the WAIT result was gated) → exception → order never placed (18 attempts, 10:19–11:25).
