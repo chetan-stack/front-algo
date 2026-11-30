@@ -116,6 +116,8 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
   const [chain, setChain] = useState(null)
   const [chainLoading, setChainLoading] = useState(false)
   const [pendingOrders, setPendingOrders] = useState([])
+  // "View chart" from a My Strategies paper trade: show THAT trade, not the bot's order on the same contract
+  const [paper, setPaper] = useState(null)
   const [orderEdit, setOrderEdit] = useState({ stoplosspoint: '', targetpoint: '' })
   const [orderBusy, setOrderBusy] = useState(false)
   const [tradeBusy, setTradeBusy] = useState(false)
@@ -251,6 +253,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
 
   useEffect(() => {
     if (!jump) return
+    setPaper(jump.paper ? { ...jump.paper, symbol: jump.symbol } : null)
     setSymbol(jump.symbol)
     setLabel(jump.label)
     // Market Analysis "View strategy": draw the AI entry / target / stoploss lines,
@@ -566,7 +569,8 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
   // crypto: open position only. Its order list keeps one entry per symbol forever and
   // futures always use BTCUSD/ETHUSD, so falling back to the last closed one showed a
   // "Pending order" box (and its lines) on every BTC chart after any trade.
-  const matchedOrder = strikeMatches.findLast((o) => !isExited(o)) ?? (market === 'crypto' ? null : strikeMatches.at(-1)) ?? null
+  const paperHere = paper && paper.symbol === symbol ? paper : null
+  const matchedOrder = paperHere ? null : strikeMatches.findLast((o) => !isExited(o)) ?? (market === 'crypto' ? null : strikeMatches.at(-1)) ?? null
 
   useEffect(() => { hasMatchedOrderRef.current = !!matchedOrder }, [matchedOrder])
   // Only an OPEN position gets its analyst alert, and only the newest one.
@@ -590,19 +594,40 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
   }, [matchedOrder?.symbol, matchedOrder?.stoplosspoint, matchedOrder?.targetpoint])
 
   useEffect(() => {
+    if (!paperHere?.id) return
+    const load = async () => {
+      try {
+        const d = await (await apiFetch(`/api/strategy/today?market=${paperHere.market}`)).json()
+        const t = d.trades?.find((x) => x.id === paperHere.id)
+        if (t) setPaper((p) => (p?.id === t.id ? { ...t, symbol: p.symbol } : p))
+      } catch { /* backend restarting */ }
+    }
+    const id = setInterval(load, 5000)
+    return () => clearInterval(id)
+  }, [paperHere?.id])
+
+  async function exitPaper() {
+    if (!window.confirm('Exit this paper trade now at the current price?')) return
+    await apiFetch(`/api/strategy/trades/${paperHere.id}/exit`, { method: 'POST' })
+  }
+
+  useEffect(() => {
     const series = seriesRef.current
     if (!series) return
     priceLinesRef.current.forEach((l) => series.removePriceLine(l))
     priceLinesRef.current = []
 
-    const levels = matchedOrder && computeLevels(matchedOrder)
+    // paper SL/target on the index chart (basis 'chart') don't belong on the option chart
+    const levels = paperHere ? (paperHere.basis === 'chart' ? null : { entry: paperHere.entry_px, target: paperHere.target, stoploss: paperHere.sl })
+      : matchedOrder && computeLevels(matchedOrder)
     if (!levels) return
     priceLinesRef.current.push(
       series.createPriceLine({ price: levels.entry, color: '#787b86', lineWidth: 1, lineStyle: LineStyle.Dotted, axisLabelVisible: true, title: 'Entry' }),
       series.createPriceLine({ price: levels.target, color: '#26a69a', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'Target' }),
       series.createPriceLine({ price: levels.stoploss, color: '#ef5350', lineWidth: 1, lineStyle: LineStyle.Dashed, axisLabelVisible: true, title: 'Stoploss' }),
     )
-  }, [matchedOrder?.symbol, matchedOrder?.entryPrice, matchedOrder?.stoplosspoint, matchedOrder?.targetpoint, matchedOrder?.trend])
+  }, [matchedOrder?.symbol, matchedOrder?.entryPrice, matchedOrder?.stoplosspoint, matchedOrder?.targetpoint, matchedOrder?.trend,
+    paperHere?.id, paperHere?.sl, paperHere?.target])
 
   useEffect(() => {
     const series = seriesRef.current
@@ -1059,6 +1084,24 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
           ))}
         </div>
       )}
+
+      {paperHere && (() => {
+        const open = paperHere.status === 'open'
+        const pnl = open ? (paperHere.last_px - paperHere.entry_px) * paperHere.units * paperHere.inst : paperHere.pnl
+        const row = { display: 'flex', justifyContent: 'space-between', marginBottom: 6 }
+        return <FloatPanel title="Paper trade" style={{ top: 44, right: 8, width: 240 }}>
+          <div style={{ background: '#1e222d', border: '1px solid #2a2e39', borderRadius: '0 0 6px 6px', padding: 10, fontSize: 12, color: '#d1d4dc' }}>
+            <div style={row}><b>{paperHere.strategy_name}</b><span style={{ color: paperHere.inst > 0 ? '#26a69a' : '#ef5350' }}>{paperHere.inst > 0 ? 'buy' : 'sell'} ×{paperHere.qty}</span></div>
+            <div style={row}><span style={{ color: '#787b86' }}>P&amp;L {open ? '(live)' : ''}</span>
+              <b style={{ color: profitColor(pnl) }}>{fmtPnl(pnl, market, paperHere.symbol)}</b></div>
+            <div style={{ color: '#787b86', marginBottom: 6 }}>Entry {paperHere.entry_px} · Now {open ? paperHere.last_px : paperHere.exit_px}</div>
+            <div style={{ color: '#787b86', marginBottom: 8 }}>SL {Number(paperHere.sl).toFixed(2)} · Target {paperHere.target != null ? Number(paperHere.target).toFixed(2) : '—'}{paperHere.basis === 'chart' ? ' (index)' : ''}</div>
+            <button onClick={exitPaper} disabled={!open} style={{ width: '100%', background: 'transparent', color: '#ef5350', border: '1px solid #ef5350', borderRadius: 4, padding: '4px 0', cursor: 'pointer' }}>
+              {open ? 'Exit' : `Exited (${paperHere.exit_reason || ''})`}
+            </button>
+          </div>
+        </FloatPanel>
+      })()}
 
       {matchedOrder && (
         <FloatPanel title="Pending order" style={{ top: 44, right: 8, width: 240 }}>

@@ -14,7 +14,7 @@ export const livePnl = (t) => (t.status === 'open' ? (t.last_px - t.entry_px) * 
 export async function openTradeChart(t, onViewOnChart) {
   const c = contractOf(t)
   const target = await chartTarget(c.tradingsymbol || c.symbol, t.market)
-  onViewOnChart({ ...target, market: t.market })
+  onViewOnChart({ ...target, market: t.market, paper: t })
 }
 
 export default function StrategyTrades({ market, onViewOnChart, onOpenStrategies }) {
