@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from './api'
-import { contractOf, livePnl, openTradeChart } from './StrategyTrades'
+import { contractOf, livePnl, openTradeChart, sideText, pxText, levelText, basisNote, legsTitle, marginText } from './StrategyTrades'
 
 // "My Strategies" tab: describe a strategy in plain words, the AI asks for anything missing
 // and builds a strategy spec (backend strategy_builder.py, checked by SmartApi/custom_spec.py).
-// Every user can backtest a strategy and run saved ones in PAPER mode (strategy_engine.py): simulated trades on live
-// prices, no real orders anywhere in this tab.
+// Every user can backtest a strategy and run saved ones (strategy_engine.py): PAPER, or REAL MONEY when the strategy's
+// own Live switch AND the account's With money (Trading tab) are both on — the account's bot service places the order.
 const C = { up: '#26a69a', down: '#ef5350', warn: '#ffb74d', info: '#4fc3f7', dim: '#787b86', text: '#d1d4dc', line: '#2a2e39', card: '#1e222d' }
 const btn = { background: '#2a2e39', color: C.text, border: '1px solid #363a45', borderRadius: 4, padding: '6px 12px', cursor: 'pointer', fontSize: 12 }
 const primary = { ...btn, background: '#2962ff', borderColor: '#2962ff', color: '#fff', fontWeight: 700 }
@@ -15,6 +15,7 @@ const EXAMPLES = [
   'BTC futures 15 min: sell when price breaks below yesterday low, stoploss 1.5 ATR, target 1:2',
   'Gold: buy when supertrend turns green on 1 hour, trail stoploss 10 after 15 profit',
   'BANKNIFTY opening range breakout of first 15 minutes, both sides, 1 lot',
+  'NIFTY 5 min bear put spread when price breaks below yesterday low: buy ATM put, sell 4 strikes lower, next week expiry, SL ₹2000, target ₹4000',
 ]
 const IND = {
   close: 'close', open: 'open', high: 'high', low: 'low', volume: 'volume', prev_high: 'previous candle high',
@@ -27,13 +28,18 @@ const operand = (o) => (o.ind === 'value' ? String(o.value)
   : IND[o.ind] ? `${IND[o.ind]}${o.ind === 'volume_avg' ? `(${o.period})` : ''}`
     : `${o.ind.replace('_', ' ').toUpperCase()}(${[o.period, o.mult].filter((x) => x != null).join(', ')})`)
 const rules = (r) => r.conditions.map((c) => `${operand(c.left)} ${OPS[c.op]} ${operand(c.right)}`).join(r.mode === 'all' ? '  AND  ' : '  OR  ')
-const risk = (x) => (!x ? '—' : x.type === 'none' ? 'none'
+const risk = (x, cur = '₹') => (!x ? '—' : x.type === 'none' ? 'none' : x.type === 'money' ? `${cur}${x.value} net P&L of the whole position`
   : x.type === 'rr' ? `1:${x.value} risk:reward` : x.type === 'atr' ? `${x.value}× ATR(14)`
     : x.type === 'candle' ? `beyond signal candle${x.value ? ` + ${x.value} pts` : ''}` : x.type === 'percent' ? `${x.value}%` : `${x.value} points`)
 const storeKey = () => `strategyChat:${localStorage.getItem('actingAs') || ''}`
 
+const legRight = (l, s) => ((l.right === 'signal') === (s === 'long') ? 'CE' : 'PE')
+
 function SpecView({ spec }) {
-  const side = (s) => (spec.instrument === 'future' ? (s === 'long' ? 'BUY future' : 'SELL future')
+  const cur = spec.market === 'india' ? '₹' : '$'
+  const pnlBasis = spec.legs && spec.stoploss?.type === 'money'
+  const side = (s) => (spec.legs ? spec.legs.map((l) => `${l.action.toUpperCase()} ${l.strike} ${legRight(l, s)}`).join(' + ')
+    : spec.instrument === 'future' ? (s === 'long' ? 'BUY future' : 'SELL future')
     : spec.option_action === 'sell' ? (s === 'long' ? `SELL ${spec.strike} PE` : `SELL ${spec.strike} CE`) : (s === 'long' ? `BUY ${spec.strike} CE` : `BUY ${spec.strike} PE`))
   const row = (k, v) => <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 8, padding: '5px 0', borderBottom: `1px solid ${C.line}`, fontSize: 13 }}>
     <span style={{ color: C.dim }}>{k}</span><span>{v}</span></div>
@@ -41,10 +47,13 @@ function SpecView({ spec }) {
     {row('Market', `${spec.symbol} ${spec.instrument} · ${spec.market === 'india' ? 'India' : 'Crypto'} · ${spec.timeframe} candles`)}
     {['long', 'short'].filter((s) => spec[`entry_${s}`]).map((s) => <div key={s}>{row(s === 'long' ? 'Bullish entry' : 'Bearish entry',
       <span><b style={{ color: s === 'long' ? C.up : C.down }}>{side(s)}</b> when {rules(spec[`entry_${s}`])}</span>)}</div>)}
-    {row('Quantity', `${spec.quantity} ${spec.market === 'india' ? 'lot(s)' : 'contract(s)'}`)}
-    {row('Stoploss', risk(spec.stoploss))}
-    {row('Target', risk(spec.target))}
-    {row('Trailing SL', spec.trailing ? `after +${spec.trailing.activate_after} pts, trail by ${spec.trailing.trail_by}` : 'off')}
+    {spec.instrument === 'option' && row('Expiry', spec.expiry === 'next' ? 'next expiry (next week)' : 'nearest expiry')}
+    {spec.legs && row('Legs', `${spec.legs.length}-leg position · every sold option is hedged by a bought one (max loss is capped)`)}
+    {row('Quantity', `${spec.quantity} ${spec.market === 'india' ? 'lot(s)' : 'contract(s)'}${spec.legs ? ' per leg' : ''}`)}
+    {row('Stoploss', risk(spec.stoploss, cur))}
+    {row('Target', risk(spec.target, cur))}
+    {row('Trailing SL', spec.trailing ? (pnlBasis ? `after +${cur}${spec.trailing.activate_after} net, trail by ${cur}${spec.trailing.trail_by}`
+      : `after +${spec.trailing.activate_after} pts, trail by ${spec.trailing.trail_by}`) : 'off')}
     {row('Opposite signal', spec.exit_on_opposite ? 'exits the position' : 'ignored')}
     {row('Entry window', `${spec.start_time}–${spec.end_time} IST · ${spec.days.join(', ')}`)}
     {row('Square-off', spec.squareoff_time || 'none')}
@@ -88,12 +97,49 @@ function BacktestView({ bt, onClose }) {
   </div>
 }
 
+// Money one entry needs right now (per signal side): contracts it would trade, net premium, broker margin.
+// Saved strategy: GET /api/strategy/{id}/margin; draft: POST /api/strategy/margin. Backend caches 60s.
+function MarginBox({ spec, sid }) {
+  const [m, setM] = useState(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  async function load() {
+    setBusy(true); setErr('')
+    try {
+      const r = sid ? await apiFetch(`/api/strategy/${sid}/margin`)
+        : await apiFetch('/api/strategy/margin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ spec }) })
+      const d = await r.json()
+      if (!r.ok) throw new Error(d.detail || `HTTP ${r.status}`)
+      setM(d)
+    } catch (e) { setErr(e.message) }
+    setBusy(false)
+  }
+  useEffect(() => { load() }, [sid, JSON.stringify(spec || null)])
+  const cur = m?.currency === 'USD' ? '$' : '₹'
+  return <div style={{ background: '#131722', border: `1px solid ${C.line}`, borderRadius: 6, padding: '6px 10px', marginTop: 8, fontSize: 12 }}>
+    <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+      <b>Margin needed per entry</b><span style={{ color: C.dim, fontSize: 11 }}>{m ? `prices at ${m.at}` : ''}</span>
+      <button style={{ ...btn, padding: '1px 8px', marginLeft: 'auto', fontSize: 11 }} onClick={load} disabled={busy}>{busy ? '…' : '↻'}</button>
+    </div>
+    {err && <div style={{ color: C.warn, fontSize: 11 }}>{err}</div>}
+    {m?.sides.map((x) => <div key={x.side} style={{ marginTop: 4 }}>
+      <span style={{ color: x.side === 'long' ? C.up : C.down }}>{x.side === 'long' ? 'Bullish' : 'Bearish'}:</span>{' '}
+      <b>{x.margin != null ? `${cur}${Math.round(x.margin).toLocaleString('en-IN')}` : '—'}</b>
+      <span style={{ color: C.dim }}> · {x.note}{x.net_premium != null ? ` · net ${x.net_premium >= 0 ? 'debit' : 'credit'} ${cur}${Math.abs(x.net_premium)}/unit` : ''}</span>
+      <div style={{ color: C.dim, fontSize: 11 }}>{x.contracts.join('  ·  ')}</div>
+    </div>)}
+  </div>
+}
+
 function TradeTable({ rows, currency }) {
+  const withMargin = rows.some((t) => 'margin' in t)
   return <div style={{ overflowX: 'auto', marginTop: 6 }}><table style={{ width: '100%', fontSize: 11, borderCollapse: 'collapse' }}>
-    <thead><tr style={{ color: C.dim, textAlign: 'left' }}><th>Entry</th><th>Trade</th><th>In</th><th>Exit</th><th>Out</th><th>Why</th><th style={{ textAlign: 'right' }}>P&L</th></tr></thead>
+    <thead><tr style={{ color: C.dim, textAlign: 'left' }}><th>Entry</th><th>Trade</th><th>In</th><th>Exit</th><th>Out</th><th>Why</th>{withMargin && <th>Margin</th>}<th style={{ textAlign: 'right' }}>P&L</th></tr></thead>
     <tbody>{rows.map((t, i) => <tr key={i} style={{ borderTop: `1px solid ${C.line}` }}>
-      <td>{hhmm(t.entry_time)}</td><td>{t.side} {t.contract}</td><td>{t.entry_px}</td><td>{t.exit_time ? hhmm(t.exit_time) : 'open'}</td>
-      <td>{t.exit_px ?? t.last_px ?? ''}</td><td>{t.exit_reason || ''}</td>
+      <td>{hhmm(t.entry_time)}</td><td title={withMargin ? legsTitle(t) : ''}>{t.mode === 'live' ? '💰 ' : ''}{t.side}{withMargin ? ` ${sideText(t)}` : ''} {t.contract}</td>
+      <td>{withMargin ? pxText(t, t.entry_px) : t.entry_px}</td><td>{t.exit_time ? hhmm(t.exit_time) : 'open'}</td>
+      <td>{withMargin ? pxText(t, t.exit_px ?? t.last_px) : t.exit_px ?? t.last_px ?? ''}</td><td>{t.exit_reason || ''}</td>
+      {withMargin && <td style={{ color: t.margin != null ? C.text : C.dim }}>{marginText(t)}</td>}
       <td style={{ textAlign: 'right', color: pnlColor(t.pnl) }}>{t.pnl == null ? '' : fmt(t.pnl, currency)}</td></tr>)}</tbody>
   </table></div>
 }
@@ -142,7 +188,8 @@ function AdminAll({ onViewOnChart }) {
             <td>{s.name}<div style={{ color: C.dim, fontSize: 10 }}>{s.spec.symbol} {s.spec.instrument} · {s.spec.timeframe}</div></td>
             <td style={{ color: s.status === 'running' ? C.up : C.dim }}>{s.status}{s.engine?.error ? <div style={{ color: C.down, fontSize: 10 }}>⚠ {s.engine.error}</div> : s.status === 'running' && s.engine?.note ? <div style={{ color: C.info, fontSize: 10 }}>{s.engine.note}</div> : null}</td>
             <td>{s.today.trades} · <span style={{ color: pnlColor(s.today.pnl) }}>{fmt(s.today.pnl, cur)}</span></td>
-            <td>{s.open ? <span>{contractOf(s.open).label} <b style={{ color: pnlColor(livePnl(s.open)) }}>{fmt(livePnl(s.open), cur)}</b></span> : '—'}</td>
+            <td>{s.open ? <span title={legsTitle(s.open)}>{contractOf(s.open).label} <b style={{ color: pnlColor(livePnl(s.open)) }}>{fmt(livePnl(s.open), cur)}</b>
+              <span style={{ color: C.dim, fontSize: 10 }}> · margin {marginText(s.open)}</span></span> : '—'}</td>
             <td style={{ whiteSpace: 'nowrap', textAlign: 'right' }}>
               {s.open && <button style={{ ...btn, padding: '3px 8px' }} onClick={() => openTradeChart(s.open, onViewOnChart).catch((e) => setMsg(e.message))}>Chart</button>}
               <button style={{ ...btn, padding: '3px 8px', marginLeft: 4 }} onClick={() => setOpenLog(openLog === s.id ? null : s.id)}>Log</button>
@@ -156,11 +203,11 @@ function AdminAll({ onViewOnChart }) {
 
 const BADGE = { running: ['RUNNING · PAPER', C.up], stopped: ['STOPPED', C.dim], draft: ['DRAFT', C.warn] }
 
-function StrategyCard({ s, busy, onEdit, onDelete, onStart, onStop, onBacktest, bt, onCloseBt, testing, onViewOnChart, onMsg }) {
+function StrategyCard({ s, busy, onEdit, onDelete, onStart, onStop, onLive, onBacktest, bt, onCloseBt, testing, onViewOnChart, onMsg }) {
   const [trades, setTrades] = useState(null)
   const [showLog, setShowLog] = useState(s.status === 'running')
   async function exitOpen() {
-    if (!window.confirm(`Exit the open paper trade ${contractOf(o).label} at the current price? The strategy keeps running.`)) return
+    if (!window.confirm(`Exit the open ${o.mode === 'live' ? 'LIVE trade (real sell at the broker)' : 'paper trade'} ${contractOf(o).label} at the current price? The strategy keeps running.`)) return
     const r = await apiFetch(`/api/strategy/trades/${o.id}/exit`, { method: 'POST' })
     const j = await r.json().catch(() => ({}))
     onMsg(r.ok ? j.message : j.detail || 'Exit failed')
@@ -181,29 +228,33 @@ function StrategyCard({ s, busy, onEdit, onDelete, onStart, onStop, onBacktest, 
         <div style={{ color: C.dim, fontSize: 11 }}>{s.spec.symbol} {s.spec.instrument} · {s.spec.timeframe} · updated {s.updated}</div>
       </div>
       <span style={{ fontSize: 10, fontWeight: 700, color: col, border: `1px solid ${col}`, borderRadius: 10, padding: '1px 8px', whiteSpace: 'nowrap' }}>
-        {s.status === 'running' && <span className="pulse-dot" style={{ display: 'inline-block', width: 6, height: 6, borderRadius: 3, background: C.up, marginRight: 4 }} />}{label}</span>
+        {s.status === 'running' && <span className="pulse-dot" style={{ display: 'inline-block', width: 6, height: 6, borderRadius: 3, background: C.up, marginRight: 4 }} />}{s.live ? label.replace(' · PAPER', '') : label}</span>
+      {!!s.live && <span title="Real orders while the account's With money is on" style={{ fontSize: 10, fontWeight: 800, color: '#fff', background: 'linear-gradient(135deg,#ef5350,#ff7043)', borderRadius: 10, padding: '1px 8px', whiteSpace: 'nowrap' }}>💰 LIVE</span>}
     </div>
     {s.status === 'running' && s.engine?.note && <div style={{ color: C.info, fontSize: 11, marginTop: 4 }}>● {s.engine.note}{s.engine.checked ? ` · ${s.engine.checked}` : ''}</div>}
     {s.engine?.error && <div style={{ color: C.down, fontSize: 11, marginTop: 4 }} role="alert">⚠ {s.engine.error}</div>}
     {(s.today.trades > 0 || o) && <div style={{ display: 'flex', gap: 12, fontSize: 12, marginTop: 6, flexWrap: 'wrap' }}>
       <span style={{ color: C.dim }}>Today: {s.today.trades} trade(s) <b style={{ color: pnlColor(s.today.pnl) }}>{fmt(s.today.pnl, cur)}</b></span>
-      {o && <span>Open: <b>{o.side}</b> {JSON.parse(o.contract).label} @ {o.entry_px} → {o.last_px} <b style={{ color: pnlColor(live) }}>{fmt(live, cur)}</b>
-        <span style={{ color: C.dim }}> · SL {Number(o.sl).toFixed(2)}{o.target != null ? ` · T ${Number(o.target).toFixed(2)}` : ''}{o.basis === 'chart' ? ' (chart price)' : ''}</span>
+      {o && <span title={legsTitle(o)}>Open{o.mode === 'live' ? <b style={{ color: C.down }}> 💰 LIVE</b> : ' (paper)'}: <b>{o.side}</b> {JSON.parse(o.contract).label} @ {pxText(o, o.entry_px)} → {o.last_px} <b style={{ color: pnlColor(live) }}>{fmt(live, cur)}</b>
+        <span style={{ color: C.dim }}> · SL {levelText(o, o.sl)}{o.target != null ? ` · T ${levelText(o, o.target)}` : ''}{basisNote(o)} · margin {marginText(o)}</span>
         <button style={{ ...btn, padding: '2px 8px', marginLeft: 6 }} onClick={() => openTradeChart(o, onViewOnChart).catch((e) => onMsg(e.message))}>View chart</button>
         <button style={{ ...btn, padding: '2px 8px', marginLeft: 4, color: C.down }} onClick={exitOpen}>Exit</button></span>}
     </div>}
     <div style={{ display: 'flex', gap: 6, marginTop: 8, flexWrap: 'wrap' }}>
       {s.status === 'running'
         ? <button style={{ ...btn, color: C.down, borderColor: C.down }} onClick={() => onStop(s)} disabled={busy}>■ Stop</button>
-        : <button style={{ ...btn, color: C.up, borderColor: C.up }} onClick={() => onStart(s)} disabled={busy || testing}>▶ Run (paper)</button>}
+        : <button style={{ ...btn, color: C.up, borderColor: C.up }} onClick={() => onStart(s)} disabled={busy || testing}>▶ Run{s.live ? '' : ' (paper)'}</button>}
+      <button style={{ ...btn, ...(s.live ? { color: '#fff', background: '#c62828', borderColor: '#ef5350' } : {}) }} onClick={() => onLive(s, !s.live)} disabled={busy}
+        title="Real money needs this AND your account's With money on">{s.live ? '💰 Live: ON' : 'Live: OFF'}</button>
       <button style={btn} onClick={() => onBacktest(s.spec, s.id)} disabled={busy || testing}>{testing ? 'Testing…' : 'Backtest'}</button>
       <button style={btn} onClick={toggleTrades}>{trades ? 'Hide trades' : 'Trades'}</button>
       <button style={btn} onClick={() => setShowLog((x) => !x)}>{showLog ? 'Hide log' : 'Log'}</button>
       <button style={btn} onClick={() => onEdit(s)} disabled={busy}>Edit</button>
       <button style={{ ...btn, color: C.down }} onClick={() => onDelete(s)} disabled={busy || s.status === 'running'} title={s.status === 'running' ? 'Stop it first' : ''}>Delete</button>
     </div>
+    <MarginBox sid={s.id} key={s.updated} />
     {bt && <BacktestView bt={bt} onClose={onCloseBt} />}
-    {trades && (trades.length ? <TradeTable rows={trades} currency={cur} /> : <div style={{ color: C.dim, fontSize: 12, marginTop: 6 }}>No paper trades yet.</div>)}
+    {trades && (trades.length ? <TradeTable rows={trades} currency={cur} /> : <div style={{ color: C.dim, fontSize: 12, marginTop: 6 }}>No trades yet.</div>)}
     {showLog && <LogView sid={s.id} />}
   </div>
 }
@@ -305,8 +356,22 @@ export default function StrategyBuilder({ isAdmin, onViewOnChart }) {
       load()
     } catch (e) { setErr(e.message) }
   }
-  const start = (s) => window.confirm(`Run "${s.name}" in PAPER mode?\nIt trades simulated money on live prices; no real orders are placed.`) && act(`/api/strategy/${s.id}/start`, `"${s.name}" is running (paper). It waits for the next candle.`)
-  const stop = (s) => window.confirm(`Stop "${s.name}"?${s.open ? '\nIts open paper trade will be closed at the current price.' : ''}`) && act(`/api/strategy/${s.id}/stop`)
+  const start = (s) => window.confirm(s.live
+    ? `Run "${s.name}" with the Live switch ON?\nWhile your account's "With money" is on, every entry places a REAL order at your broker. With money off = paper.`
+    : `Run "${s.name}" in PAPER mode?\nIt trades simulated money on live prices; no real orders are placed.`)
+    && act(`/api/strategy/${s.id}/start`, `"${s.name}" is running${s.live ? '' : ' (paper)'}. It waits for the next candle.`)
+  const stop = (s) => window.confirm(`Stop "${s.name}"?${s.open ? `\nIts open ${s.open.mode === 'live' ? 'LIVE trade will be sold at the broker' : 'paper trade will be closed'} at the current price.` : ''}`) && act(`/api/strategy/${s.id}/stop`)
+  async function setLive(s, on) {
+    if (on && !window.confirm(`Turn on REAL MONEY for "${s.name}"?\n\nNew entries will place real orders at your broker (${s.spec.market === 'india' ? 'AngelOne' : 'DeltaEx'}) whenever your account's "With money" is ON (Trading tab). With money off = still paper.\n${s.spec.market === 'india' ? 'Broker stoploss order, daily loss cap, kill switch and funds check apply. Option selling is hedged automatically.' : 'No exchange-side stoploss for crypto: the engine exits on its 5-second check. Futures use the leverage set in your DeltaEx account.'}\n\nA trade already open keeps its mode.`)) return
+    setErr(''); setNote('')
+    try {
+      const res = await apiFetch(`/api/strategy/${s.id}/live`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) })
+      const d = await res.json()
+      if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`)
+      setNote(on ? `💰 Live switch ON for "${s.name}" — real orders while With money is on.` : `Live switch OFF for "${s.name}" — new entries are paper.`)
+      load()
+    } catch (e) { setErr(e.message) }
+  }
 
   async function runBacktest(spec, key) {
     setErr(''); setTesting(key)
@@ -350,7 +415,7 @@ export default function StrategyBuilder({ isAdmin, onViewOnChart }) {
         </div>
         <div style={{ flex: 1, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 8, paddingRight: 4 }}>
           {messages.length === 0 && <div style={{ color: C.dim, fontSize: 13 }}>
-            <p style={{ marginTop: 0 }}>Write what you want to trade: which market, when to enter, stoploss and target. If something is missing, the AI will ask. Supported: NIFTY / BANKNIFTY / SENSEX options, BTC / ETH options or futures, gold (XAUT futures).</p>
+            <p style={{ marginTop: 0 }}>Write what you want to trade: which market, when to enter, stoploss and target. If something is missing, the AI will ask. Supported: NIFTY / BANKNIFTY / SENSEX options (also hedged spreads up to 4 legs, this or next week's expiry), BTC / ETH options or futures, gold (XAUT futures).</p>
             {EXAMPLES.map((x) => <button key={x} style={{ ...btn, display: 'block', textAlign: 'left', marginBottom: 6, width: '100%' }} onClick={() => send(x)}>{x}</button>)}
           </div>}
           {messages.map((m, i) => (
@@ -379,6 +444,7 @@ export default function StrategyBuilder({ isAdmin, onViewOnChart }) {
           </div>
           {draft ? <>
             <SpecView spec={draft} />
+            <MarginBox spec={draft} />
             <div style={{ display: 'flex', gap: 8, marginTop: 12, alignItems: 'center' }}>
               <button style={primary} onClick={() => save(false)} disabled={busy}>{editId ? `Save changes to "${editing?.name || 'strategy'}"` : 'Save strategy'}</button>
               {editId && <button style={btn} onClick={() => save(true)} disabled={busy}>Save as new</button>}
@@ -394,9 +460,9 @@ export default function StrategyBuilder({ isAdmin, onViewOnChart }) {
           </div>
           {list.length === 0 && <div style={{ color: C.dim, fontSize: 13 }}>No saved strategies yet.</div>}
           {list.map((s) => <StrategyCard key={s.id} s={s} busy={busy} testing={testing === s.id} bt={bts[s.id]} onCloseBt={() => closeBt(s.id)}
-            onEdit={edit} onDelete={remove} onStart={start} onStop={stop} onBacktest={runBacktest} onViewOnChart={onViewOnChart} onMsg={(m) => { setNote(m); setTimeout(load, 6000) }} />)}
+            onEdit={edit} onDelete={remove} onStart={start} onStop={stop} onLive={setLive} onBacktest={runBacktest} onViewOnChart={onViewOnChart} onMsg={(m) => { setNote(m); setTimeout(load, 6000) }} />)}
           {note && <div style={{ color: C.up, fontSize: 12, marginTop: 8 }} role="status">{note}</div>}
-          <div style={{ color: C.dim, fontSize: 11, marginTop: 8 }}>Paper mode only: simulated trades on live prices, no real orders. India positions square off at 15:10. Trades also show in the Trading / Crypto Trading tab; entries, exits and errors also go to Notifications.</div>
+          <div style={{ color: C.dim, fontSize: 11, marginTop: 8 }}>Paper by default: simulated trades on live prices. 💰 Live = real orders, only while the strategy's Live switch AND your account's With money are both on. India positions square off at 15:10. Trades also show in the Trading / Crypto Trading tab; entries, exits and errors also go to Notifications.</div>
         </section>
         {isAdmin && <AdminAll onViewOnChart={onViewOnChart} />}
       </aside>

@@ -2,14 +2,29 @@
 
 One engine thread inside the backend serves every user: candles are fetched once per symbol/timeframe
 and shared, prices come from the backend's shared AngelOne session (India) and DeltaEx's public API
-(crypto), so no broker login per user and no extra process. Nothing here places a real order.
+(crypto), so no broker login per user and no extra process.
+
+Real money: only when BOTH the strategy's own "Live" switch is on AND the account's "With money" is on. The engine
+never holds a broker session: a live entry/exit is a request to the account's own bot service (India
+ai_order_service -> SmartApi/strategy_live.py, crypto webviewdataapi -> crypto/strategy_live_crypto.py), which
+checks withmoney itself and answers paper / live / error. A trade's mode is fixed at entry ("mode" column): a
+paper trade always exits on paper, a live one always at the broker. A live entry whose answer never came back
+stays "pending" and is resolved by asking the service again, never guessed.
 
 Pure logic (indicators, signals, levels, backtest) has no I/O and is tested by test_custom_strategy.py.
 Storage: SmartApi/custom_strategy.db (strategies + trades, by username), shared by every backend copy.
 
+India also trades NSE stocks (instrument "stock", cash intraday) and MCX futures ("commodity", nearest expiry): there the
+chart IS the traded instrument (no index behind it), so every level is on its own price.
+
 Prices: stoploss/target/trailing of type points/percent are on the TRADED instrument (option premium or
 future); atr/candle stoplosses are on the chart (index / coin) price, and then the target and trailing are
 measured there too ("basis"). Money P&L is always from the traded instrument.
+
+Multi-leg options (spec "legs", India): one trade row; its price is the NET premium (bought minus sold legs, per unit),
+inst +1, so P&L = net change x units like any trade. Each leg's contract / prices / units are in the "legs" column. A
+"money" stoploss puts basis "pnl": stop / target / trailing are net P&L amounts. Every entry also records the money it
+needed ("margin": broker margin via the shared AngelOne session, premium for a pure buy; crypto futures: a note).
 """
 import datetime
 import fcntl
@@ -39,7 +54,13 @@ CRYPTO_CV = {"BTC": 0.001, "ETH": 0.01, "XAUT": 0.001}  # contract value (coins 
 DELTA = "https://cdn.india.deltaex.org/v2"
 # Backtest only: options have no usable price history here (past expiries are gone), so the premium is
 # modelled from the index move. ponytail: delta-only model, no theta/IV — swap in real option candles if needed.
-DELTA_BY_STRIKE = {"ITM1": 0.6, "ATM": 0.5, "OTM1": 0.4, "OTM2": 0.3, "OTM3": 0.2}
+def strike_steps(label):
+    """Strikes away from ATM: ITMn -> -n, OTMn -> +n (for that option's own type)."""
+    return 0 if label == "ATM" else (-1 if label.startswith("ITM") else 1) * int(label[3:])
+
+
+def strike_delta(label):  # ATM 0.5, each strike 0.1 further from it (ITM1 0.6, OTM3 0.2), kept in 0.05..0.9
+    return min(0.9, max(0.05, 0.5 - 0.1 * strike_steps(label)))
 PREMIUM_PCT = {"india": 0.004, "crypto": 0.005}  # ATM premium ≈ this × spot (rough weekly / daily level)
 BACKTEST_DAYS = {"india": {"1m": 5, "3m": 10, "5m": 20, "15m": 40, "1h": 90},
                  "crypto": {"1m": 1, "3m": 4, "5m": 6, "15m": 20, "1h": 60}}  # DeltaEx: ≤ 2000 candles a call
@@ -49,6 +70,10 @@ LIVE_DAYS = {"india": {"1m": 3, "3m": 4, "5m": 5, "15m": 10, "1h": 30},
 WARMUP = 60  # bars before the first trade (indicators settle)
 LOOP_SECONDS = 5
 OPTION_EXIT_BEFORE_EXPIRY = datetime.timedelta(minutes=30)  # crypto options
+HEDGE_OTM_STEPS = 4  # live India option selling: hedge = same expiry/right, this many strikes further OTM
+LIVE_STATUS_EVERY = 15  # seconds between broker checks of an open live trade (shared broker rate limit)
+LIVE_EXIT_RETRY = 20  # seconds before retrying a live exit that didn't complete
+PENDING_GIVE_UP = 300  # a live entry with no record at the broker after this long = not placed
 
 
 # ---------------------------------------------------------------- indicators (pure)
@@ -184,26 +209,51 @@ def signal(df, rules, market):
 
 # ---------------------------------------------------------------- trade levels (pure)
 
+PLAIN = ("stock", "commodity")  # India instruments whose chart is the traded instrument itself
+
+
 def basis_of(spec):
+    if spec.get("legs") and spec["stoploss"]["type"] == "money":
+        return "pnl"  # multi-leg: stop / target / trailing on the whole position's net P&L (money)
+    if spec["instrument"] in PLAIN:
+        return "instrument"  # chart = instrument: atr/candle levels are on its own price too
     return "chart" if spec["stoploss"]["type"] in ("atr", "candle") or spec["instrument"] == "future" else "instrument"
 
 
 def instrument_side(spec, side):
     """(+1 buy / -1 sell the instrument, option right or None)."""
-    if spec["instrument"] == "future":
+    if spec["instrument"] in ("future", *PLAIN):
         return (1 if side == "long" else -1), None
+    if spec.get("legs"):
+        return 1, None  # multi-leg: the trade's price is the net premium (bought minus sold), P&L = its change
     buy = spec.get("option_action", "buy") == "buy"
     right = ("CE" if side == "long" else "PE") if buy else ("PE" if side == "long" else "CE")
     return (1 if buy else -1), right
 
 
+def leg_right(leg, side):
+    """CE/PE of a leg: "signal" = CE on a long signal, PE on a short one; "other" = the opposite."""
+    sig = "CE" if side == "long" else "PE"
+    return sig if leg["right"] == "signal" else ("PE" if sig == "CE" else "CE")
+
+
+def net_px(legs, pxs):
+    """Net premium per unit of a multi-leg position: bought legs minus sold legs, each weighted by its own units
+    (equal units unless a fill was uneven), over the position's units (legs[i]["units"], base = max)."""
+    base = max(l["units"] for l in legs) or 1
+    return sum((1 if l["action"] == "buy" else -1) * px * l["units"] for l, px in zip(legs, pxs)) / base
+
+
 def levels(spec, side, p0, bar, atr):
-    """Stoploss / target on the basis price p0. bar = signal candle (for candle SL); atr = ATR(14) there."""
+    """Stoploss / target on the basis price p0. bar = signal candle (for candle SL); atr = ATR(14) there.
+    Basis "pnl" (multi-leg, money stop): p0 = 0 and every level is a net P&L amount."""
     basis = basis_of(spec)
     inst, _ = instrument_side(spec, side)
     sign = (1 if side == "long" else -1) if basis == "chart" else inst
     sl, tg = spec["stoploss"], spec["target"]
-    if sl["type"] == "points":
+    if sl["type"] == "money":
+        d = sl["value"]
+    elif sl["type"] == "points":
         d = sl["value"]
     elif sl["type"] == "percent":
         d = p0 * sl["value"] / 100
@@ -214,7 +264,9 @@ def levels(spec, side, p0, bar, atr):
     d = max(float(d), p0 * 0.0005)  # never a zero-width stop
     stop = p0 - sign * d
     target = None
-    if tg["type"] == "points":
+    if tg["type"] == "money":
+        target = p0 + sign * tg["value"]
+    elif tg["type"] == "points":
         target = p0 + sign * tg["value"]
     elif tg["type"] == "percent":
         target = p0 * (1 + sign * tg["value"] / 100)
@@ -275,19 +327,27 @@ def backtest(spec, df, units):
     sig = {s: signal(df, spec[f"entry_{s}"], market) for s in ("long", "short")}
     atr = _atr(df, 14)
     option = spec["instrument"] == "option"
-    delta = DELTA_BY_STRIKE.get(spec.get("strike"), 0.5)
+    legs = spec.get("legs")
+    delta = strike_delta(spec["strike"]) if option and spec.get("strike") else 0.5
     trades, pos, day_stats = [], None, {}
 
-    def opt_px(t, u):  # modelled premium
+    def opt_px(t, u):  # modelled premium (multi-leg: net of the legs, each with its own delta)
+        if legs:
+            return sum(l["sgn"] * max(0.05, l["prem0"] + l["cp"] * l["delta"] * (u - t["u0"])) for l in t["legs"])
         cp = 1 if t["right"] == "CE" else -1
         return max(0.05, t["prem0"] + cp * delta * (u - t["u0"]))
 
+    def pnl_at(t, u):
+        return (opt_px(t, u) - t["entry_px"]) * units
+
     def close(t, i, under, reason, basis_px=None):
         u = basis_px if (basis_px is not None and t["basis"] == "chart") else under
-        if option:
+        if basis_px is not None and t["basis"] == "pnl":
+            px = t["entry_px"] + basis_px / units  # exactly at the money stop / target
+        elif option:
             px = basis_px if (basis_px is not None and t["basis"] == "instrument") else opt_px(t, u)
-        else:
-            px = u
+        else:  # future (chart basis) / stock / MCX (chart = instrument): exit at the stop/target level itself
+            px = basis_px if basis_px is not None else under
         t.update(exit_time=df.index[i].isoformat(), exit_px=round(px, 2), exit_reason=reason,
                  pnl=round(money(spec, t["side"], t["entry_px"], px, units), 4))
         trades.append(t)
@@ -303,8 +363,9 @@ def backtest(spec, df, units):
                 close(pos, i - 1, df.close.iloc[i - 1], "square-off")
                 pos = None
         if pos:
-            if option and pos["basis"] == "instrument":
-                a, b = opt_px(pos, bar.high), opt_px(pos, bar.low)
+            if option and pos["basis"] in ("instrument", "pnl"):
+                f = pnl_at if pos["basis"] == "pnl" else opt_px
+                a, b = f(pos, bar.high), f(pos, bar.low)
                 hi, lo = max(a, b), min(a, b)
             else:
                 hi, lo = bar.high, bar.low
@@ -319,7 +380,8 @@ def backtest(spec, df, units):
                 close(pos, i, bar.close, "opposite signal")
                 pos = None
             else:
-                ref = opt_px(pos, bar.close) if option and pos["basis"] == "instrument" else bar.close
+                ref = (pnl_at(pos, bar.close) if pos["basis"] == "pnl"
+                       else opt_px(pos, bar.close) if option and pos["basis"] == "instrument" else bar.close)
                 trail(pos, ref, spec.get("trailing"))
         if pos is None:
             hh = _hhmm(close_ts)
@@ -331,12 +393,18 @@ def backtest(spec, df, units):
                 _, right = instrument_side(spec, side)
                 t = {"side": side, "right": right, "day": day, "entry_time": close_ts.isoformat(), "u0": bar.close,
                      "sq_at": squareoff_at(close_ts, spec.get("squareoff_time"))}
-                if option:
-                    t["prem0"] = bar.close * PREMIUM_PCT[market] * (delta / 0.5) ** 2
+                prem = lambda dl: bar.close * PREMIUM_PCT[market] * (dl / 0.5) ** 2
+                if legs:
+                    t["legs"] = [{"sgn": 1 if l["action"] == "buy" else -1, "cp": 1 if leg_right(l, side) == "CE" else -1,
+                                  "delta": strike_delta(l["strike"]), "prem0": prem(strike_delta(l["strike"]))} for l in legs]
+                    entry = sum(l["sgn"] * l["prem0"] for l in t["legs"])
+                elif option:
+                    t["prem0"] = prem(delta)
                     entry = t["prem0"]
                 else:
                     entry = bar.close
-                p0 = entry if (option and basis_of(spec) == "instrument") else bar.close
+                b = basis_of(spec)
+                p0 = 0.0 if b == "pnl" else entry if (option and b == "instrument") else bar.close
                 t.update(entry_px=round(entry, 2), **levels(spec, side, p0, bar, atr.iloc[i]))
                 pos = t
                 st["trades"] += 1
@@ -370,6 +438,16 @@ def _frame(rows):
     return df.astype(float)
 
 
+def chart_kind(spec):
+    """Which candles a spec runs on: india index / stock / MCX, or the crypto coin (options and futures share it)."""
+    return spec["instrument"] if spec["market"] == "india" and spec["instrument"] in PLAIN else ""
+
+
+def session(spec):
+    """India market hours for entries/candles (HH:MM, IST): NSE 09:15-15:30, MCX 09:00-23:30."""
+    return ("09:00", "23:30") if spec.get("instrument") == "commodity" else ("09:15", "15:30")
+
+
 def closed_only(df, tf, now=None):
     now = now or pd.Timestamp.now(tz=IST)
     return df[df.index + pd.Timedelta(minutes=TF_MIN[tf]) <= now]
@@ -378,16 +456,21 @@ def closed_only(df, tf, now=None):
 class Data:
     """Candles + prices. india_ltp(exch, symbol, token) -> float is the backend's shared AngelOne LTP."""
 
-    def __init__(self, india_ltp, india_candles, scrip_rows):
-        self.india_ltp, self.india_candles, self.scrip_rows = india_ltp, india_candles, scrip_rows
+    def __init__(self, india_ltp, india_candles, scrip_rows, india_margin=None):
+        """india_margin(positions) -> broker's totalMarginRequired (AngelOne getMarginApi on the shared session)."""
+        self.india_ltp, self.india_candles, self.scrip_rows, self.india_margin = india_ltp, india_candles, scrip_rows, india_margin
         self._ticks, self._lock = {}, threading.Lock()
         self._expiries = None
 
-    def candles(self, market, symbol, tf, days):
+    def candles(self, market, symbol, tf, days, kind=""):
         to = datetime.datetime.now(IST)
         frm = to - datetime.timedelta(days=days)
         if market == "india":
-            exch, _, token, _, _ = INDIA[symbol]
+            if kind:
+                r = self.plain_row(kind, symbol)
+                exch, token = r["exch_seg"], r["token"]
+            else:
+                exch, _, token, _, _ = INDIA[symbol]
             rows = self.india_candles(exch, token, ANGEL_TF[tf], frm.strftime("%Y-%m-%d %H:%M"), to.strftime("%Y-%m-%d %H:%M")) or []
             return _frame([[pd.Timestamp(r[0]), *r[1:6]] for r in rows])
         res = requests.get(f"{DELTA}/history/candles", params={"resolution": tf, "symbol": CRYPTO_PERP[symbol],
@@ -410,6 +493,9 @@ class Data:
         return r
 
     def chart_price(self, spec):
+        if spec["market"] == "india" and chart_kind(spec):
+            r = self.plain_row(chart_kind(spec), spec["symbol"])
+            return round(float(self.india_ltp(r["exch_seg"], r["symbol"], r["token"])), 4)
         if spec["market"] == "india":
             exch, name, token, _, _ = INDIA[spec["symbol"]]
             return round(float(self.india_ltp(exch, name, token)), 4)
@@ -419,6 +505,45 @@ class Data:
         if c["market"] == "india":
             return round(float(self.india_ltp(c["exch"], c["tradingsymbol"], c["token"])), 4)
         return round(float(self.delta_ticker(c["symbol"])["mark_price"]), 4)
+
+    def _plain(self):
+        """Scrip-master rows for stocks (NSE "<NAME>-EQ") and MCX futures (FUTCOM of the supported names), built once."""
+        if getattr(self, "_plain_rows", None) is None:
+            stocks, mcx = {}, {}
+            for r in self.scrip_rows():
+                if r.get("exch_seg") == "NSE" and not r.get("instrumenttype") and str(r.get("symbol", "")).endswith("-EQ"):
+                    stocks[r["symbol"][:-3]] = r
+                elif r.get("exch_seg") == "MCX" and r.get("instrumenttype") == "FUTCOM" and r.get("name") in custom_spec.MCX:
+                    mcx.setdefault(r["name"], []).append(r)
+            self._plain_rows = (stocks, mcx)
+        return self._plain_rows
+
+    def plain_row(self, kind, symbol):
+        """The stock's NSE row, or the MCX future that trades now (nearest expiry after today: never the expiry day)."""
+        stocks, mcx = self._plain()
+        if kind == "stock":
+            r = stocks.get(symbol)
+            if not r:
+                raise RuntimeError(f"{symbol} is not an NSE stock in AngelOne's scrip master")
+            return r
+        today = datetime.datetime.now(IST).date()
+        rows = [(datetime.datetime.strptime(r["expiry"], "%d%b%Y").date(), r) for r in mcx.get(symbol, [])]
+        rows = [x for x in rows if x[0] > today]
+        if not rows:
+            raise RuntimeError(f"no MCX {symbol} future found in scrip master")
+        return min(rows, key=lambda x: x[0])[1]
+
+    def plain_contract(self, spec):
+        """Contract dict for a stock / MCX future. units_per_qty = P&L per 1-rupee move per lot (or share);
+        lot = broker order units per lot; per_unit = P&L per order unit; tick = price step (scrip tick_size is paise)."""
+        kind = spec["instrument"]
+        r = self.plain_row(kind, spec["symbol"])
+        lot = 1 if kind == "stock" else int(r["lotsize"])
+        per_unit = 1 if kind == "stock" else custom_spec.MCX[spec["symbol"]]
+        name = spec["symbol"]
+        return {"market": "india", "exch": r["exch_seg"], "tradingsymbol": r["symbol"], "token": r["token"], "label": r["symbol"],
+                "units_per_qty": lot * per_unit, "lot": lot, "per_unit": per_unit, "tick": float(r.get("tick_size") or 5) / 100,
+                "expiry": None, "chart": f"NSE:{name}" if kind == "stock" else f"MCX:{name}1!"}
 
     def _india_index(self):
         if self._expiries is None:
@@ -434,29 +559,39 @@ class Data:
         """Lot size (India, nearest expiry) or coins per contract (crypto) — for backtest P&L."""
         if spec["market"] == "crypto":
             return CRYPTO_CV[spec["symbol"]]
+        if spec["instrument"] in PLAIN:
+            return self.plain_contract(spec)["units_per_qty"]
         today = datetime.datetime.now(IST).date()
         rows = [(e, r) for (n, e, _, _), r in self._india_index().items() if n == spec["symbol"] and e >= today]
         if not rows:
             raise RuntimeError(f"no {spec['symbol']} options in scrip master")
         return int(min(rows, key=lambda x: x[0])[1]["lotsize"])
 
-    def pick_contract(self, spec, side, spot):
-        """The contract a signal trades: future, or nearest-expiry option at the spec's strike."""
+    def pick_contract(self, spec, side, spot, extra_otm=0, leg=None):
+        """The contract a signal trades: future, or an option at the spec's strike and expiry (nearest, or the next
+        one); extra_otm more strikes out of the money: the hedge leg of a live option sell; leg = one multi-leg leg."""
         _, right = instrument_side(spec, side)
+        label = spec.get("strike")
+        if leg:
+            right, label = leg_right(leg, side), leg["strike"]
+        nth = 1 if spec.get("expiry") == "next" else 0
+        if spec["market"] == "india" and spec["instrument"] in PLAIN:
+            return self.plain_contract(spec)
         if spec["instrument"] == "future":
             t = self.delta_ticker(CRYPTO_PERP[spec["symbol"]])
             return {"market": "crypto", "symbol": t["symbol"], "label": f"{t['symbol']} perpetual",
                     "units_per_qty": float(t.get("contract_value") or CRYPTO_CV[spec["symbol"]])}
-        steps = {"ATM": 0, "ITM1": -1, "OTM1": 1, "OTM2": 2, "OTM3": 3}[spec["strike"]]
+        steps = strike_steps(label) + extra_otm
         away = steps if right == "CE" else -steps  # OTM call = higher strike, OTM put = lower
         if spec["market"] == "india":
             name = spec["symbol"]
             step = INDIA[name][4]
             today = datetime.datetime.now(IST).date()
             idx = self._india_index()
-            exp = min((e for (n, e, _, _) in idx if n == name and e >= today), default=None)
-            if exp is None:
-                raise RuntimeError(f"no {name} option expiry found")
+            exps = sorted({e for (n, e, _, _) in idx if n == name and e >= today})
+            if len(exps) <= nth:
+                raise RuntimeError(f"no {'next' if nth else ''} {name} option expiry found")
+            exp = exps[nth]
             strike = round(spot / step) * step + away * step
             row = idx.get((name, exp, strike, right))
             if not row:
@@ -474,13 +609,41 @@ class Data:
                 opts.append((exp, float(t["strike_price"]), t))
         if not opts:
             raise RuntimeError(f"no {spec['symbol']} {right} option listed")
-        exp = min(o[0] for o in opts)
+        exps = sorted({o[0] for o in opts})
+        if len(exps) <= nth:
+            raise RuntimeError(f"no next {spec['symbol']} option expiry listed")
+        exp = exps[nth]
         strikes = sorted({o[1] for o in opts if o[0] == exp})
         atm_i = min(range(len(strikes)), key=lambda i: abs(strikes[i] - spot))
         k = strikes[max(0, min(len(strikes) - 1, atm_i + away))]
         t = next(o[2] for o in opts if o[0] == exp and o[1] == k)
         return {"market": "crypto", "symbol": t["symbol"], "label": t["symbol"], "expiry": exp.isoformat(),
                 "units_per_qty": float(t.get("contract_value") or CRYPTO_CV[spec["symbol"]])}
+
+
+    def margin(self, spec, legs, qty):
+        """Money needed to enter: (amount or None, note). legs = [("buy"|"sell", contract, price)], qty = order units of
+        each leg (India: lots x lot size; crypto: coins). India asks the broker (getMarginApi, hedge benefit included);
+        a pure option buy is at least its premium. Crypto: option buy = premium; futures depend on the account's leverage."""
+        cur = "₹" if spec["market"] == "india" else "$"
+        debit = sum((1 if a == "buy" else -1) * px for a, _, px in legs) * qty
+        sells = any(a == "sell" for a, _, _ in legs)
+        if spec["market"] == "crypto":
+            if spec["instrument"] == "future":
+                return None, f"notional {cur}{legs[0][2] * qty:,.2f} ÷ your DeltaEx leverage"
+            return (round(debit, 2), "premium") if not sells else (None, "set by DeltaEx")
+        api = None
+        if self.india_margin:
+            try:
+                api = float(self.india_margin([{"exchange": c["exch"], "token": str(c["token"]), "qty": int(qty), "price": 0,
+                                                "productType": "INTRADAY", "tradeType": a.upper(), "orderType": "MARKET"}
+                                               for a, c, _ in legs]))
+            except Exception as e:
+                print(f"strategy margin: broker margin call failed: {e}")
+        option = spec["instrument"] == "option"
+        if api is None:
+            return (round(debit, 2), "premium (broker margin unavailable)") if option and not sells else (None, "broker margin unavailable")
+        return round(max(api, debit if option else 0), 2), "broker margin"
 
 
 # ---------------------------------------------------------------- storage
@@ -500,8 +663,12 @@ class Store:
             CREATE INDEX IF NOT EXISTS trades_by_strategy ON trades(strategy_id, status);
             """)
             cols = {r[1] for r in c.execute("PRAGMA table_info(trades)")}
-            if "exit_req" not in cols:  # added after the first version
-                c.execute("ALTER TABLE trades ADD COLUMN exit_req INTEGER DEFAULT 0")
+            for col, typ in (("exit_req", "INTEGER DEFAULT 0"), ("mode", "TEXT DEFAULT 'paper'"), ("hedge", "TEXT"),
+                             ("legs", "TEXT"), ("margin", "REAL"), ("margin_note", "TEXT")):
+                if col not in cols:  # added after the first version
+                    c.execute(f"ALTER TABLE trades ADD COLUMN {col} {typ}")
+            if "live" not in {r[1] for r in c.execute("PRAGMA table_info(strategies)")}:
+                c.execute("ALTER TABLE strategies ADD COLUMN live INTEGER DEFAULT 0")  # the strategy's own Live switch
 
     def db(self):
         c = sqlite3.connect(self.path, timeout=10)
@@ -528,20 +695,24 @@ class Store:
                           (json.dumps(spec), spec["name"], now, sid, username))
             else:
                 sid = uuid.uuid4().hex[:12]
-                c.execute("INSERT INTO strategies VALUES (?,?,?,?,?,?,?)", (sid, username, spec["name"], "draft", now, now, json.dumps(spec)))
+                c.execute("INSERT INTO strategies (id, username, name, status, created, updated, spec) VALUES (?,?,?,?,?,?,?)", (sid, username, spec["name"], "draft", now, now, json.dumps(spec)))
         return self.get(username, sid)
 
     def set_status(self, username, sid, status):
         with self.db() as c:
             c.execute("UPDATE strategies SET status=? WHERE id=? AND username=?", (status, sid, username))
 
+    def set_live(self, username, sid, on):
+        with self.db() as c:
+            c.execute("UPDATE strategies SET live=? WHERE id=? AND username=?", (int(bool(on)), sid, username))
+
     def delete(self, username, sid):
         with self.db() as c:
             c.execute("DELETE FROM strategies WHERE id=? AND username=?", (sid, username))
 
-    def open_trades(self):
+    def open_trades(self, status="open"):
         with self.db() as c:
-            return [dict(r) for r in c.execute("SELECT * FROM trades WHERE status='open'")]
+            return [dict(r) for r in c.execute("SELECT * FROM trades WHERE status=?", (status,))]
 
     def trades(self, username, sid, limit=100):
         with self.db() as c:
@@ -549,7 +720,7 @@ class Store:
                                                (username, sid, limit))]
 
     def user_trades(self, username, market=None, since=None, limit=200):
-        q, a = "SELECT * FROM trades WHERE username=?", [username]
+        q, a = "SELECT * FROM trades WHERE username=? AND status!='failed'", [username]
         if market:
             q, a = q + " AND market=?", a + [market]
         if since:
@@ -564,18 +735,63 @@ class Store:
     def today(self, sid):
         day = datetime.datetime.now(IST).strftime("%Y-%m-%d")
         with self.db() as c:
-            r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(pnl),0) pnl FROM trades WHERE strategy_id=? AND substr(entry_time,1,10)=?",
+            r = c.execute("SELECT COUNT(*) n, COALESCE(SUM(pnl),0) pnl FROM trades WHERE strategy_id=? AND substr(entry_time,1,10)=? "
+                          "AND status!='failed'",
                           (sid, day)).fetchone()
         return {"trades": r["n"], "pnl": round(r["pnl"], 2)}
 
     def insert_trade(self, t):
         with self.db() as c:
             keys = list(t)
-            c.execute(f"INSERT INTO trades ({','.join(keys)}) VALUES ({','.join('?' * len(keys))})", [t[k] for k in keys])
+            return c.execute(f"INSERT INTO trades ({','.join(keys)}) VALUES ({','.join('?' * len(keys))})", [t[k] for k in keys]).lastrowid
+
+    def get_trade(self, tid):
+        with self.db() as c:
+            r = c.execute("SELECT * FROM trades WHERE id=?", (tid,)).fetchone()
+        return dict(r) if r else None
 
     def update_trade(self, tid, **kw):
         with self.db() as c:
             c.execute(f"UPDATE trades SET {', '.join(f'{k}=?' for k in kw)} WHERE id=?", [*kw.values(), tid])
+
+
+# ---------------------------------------------------------------- real-money orders (via the account's own bot service)
+
+class Live:
+    """POST /api/strategy-live/<action> on the account's service. port_of(username, market) -> port or None."""
+
+    def __init__(self, port_of, timeout=120):  # a hedged entry waits for two fills (~15s each, plus cancel)
+        self.port_of, self.timeout = port_of, timeout
+
+    def call(self, username, market, action, payload):
+        port = self.port_of(username, market)
+        if not port:
+            raise RuntimeError(f"no {market} account service for {username}")
+        r = requests.post(f"http://127.0.0.1:{port}/api/strategy-live/{action}", json=payload, timeout=self.timeout)
+        try:
+            return r.json()
+        except ValueError:
+            raise RuntimeError(f"{market} account service answered HTTP {r.status_code}")
+
+
+def live_request(spec, side, c, hedge, units, px, lv, spot):
+    """The service payload for a live entry (without tid)."""
+    inst, _ = instrument_side(spec, side)
+    if spec["market"] == "crypto":
+        return {"symbol": c["symbol"], "kind": spec["instrument"], "side": "buy" if inst > 0 else "sell", "qty": spec["quantity"]}
+    leg = lambda k: {"symbol": k["tradingsymbol"], "token": k["token"], "exch": k["exch"]}
+    # broker stoploss in PREMIUM points. On the chart (index) basis the engine exits at the exact index level; the
+    # broker order is only a backstop. ponytail: backstop = the index SL distance as premium points (~2x the
+    # expected premium move at delta 0.5) — wide on purpose, the engine's own exit comes first.
+    pts = abs(px - lv["sl"]) if lv["basis"] == "instrument" else abs(spot - lv["sl"])
+    if spec["instrument"] in PLAIN:  # stock / MCX: plain buy or sell, order qty = lots x lotsize (shares for stocks)
+        return {"kind": "buy" if inst > 0 else "sell", "segment": spec["instrument"], "main": leg(c), "ltp": px,
+                "qty": int(spec["quantity"] * c["lot"]), "tick": c["tick"], "sl_points": round(abs(px - lv["sl"]), 2)}
+    out = {"kind": "buy" if inst > 0 else "sell_hedged", "segment": "option", "main": leg(c), "qty": int(units), "ltp": px,
+           "sl_points": round(pts, 2)}
+    if hedge:
+        out["hedge"] = leg(hedge)
+    return out
 
 
 # ---------------------------------------------------------------- live paper engine
@@ -584,8 +800,9 @@ class Engine:
     """One thread for every user's running strategies. Only one engine per machine (file lock), so a
     second backend copy (e.g. a test one) can never double-trade the same strategies."""
 
-    def __init__(self, store, data, lock_path, log_dir=None):
-        self.store, self.data, self.lock_path, self.log_dir = store, data, lock_path, log_dir
+    def __init__(self, store, data, lock_path, log_dir=None, live=None):
+        self.store, self.data, self.lock_path, self.log_dir, self.live = store, data, lock_path, log_dir, live
+        self._live_checked, self._exit_wait = {}, {}  # trade id -> time of the last broker check / exit retry
         self._last_err = {}
         self._lag_warned = set()
         self.fetches = {}  # "market:symbol:tf" -> candle API calls since start (watch the shared rate limit)
@@ -646,14 +863,15 @@ class Engine:
                 traceback.print_exc()
             time.sleep(max(1.0, LOOP_SECONDS - (time.time() - t0)))
 
-    def _india_open(self, now):
-        return now.weekday() < 5 and "09:15" <= now.strftime("%H:%M") <= "15:30"
+    def _india_open(self, now, spec=None):
+        a, b = session(spec or {})
+        return now.weekday() < 5 and a <= now.strftime("%H:%M") <= b
 
     def _bars(self, spec):
         """Candles for this market/symbol/timeframe, shared by every strategy. Fetched a few seconds after a candle
         should have closed; if the broker hasn't published it yet, retry with backoff (4s → 8s → 16s → 30s) instead
         of hammering the shared AngelOne session."""
-        key = (spec["market"], spec["symbol"], spec["timeframe"])
+        key = (spec["market"], spec["symbol"], spec["timeframe"], chart_kind(spec))
         tf = TF_MIN[spec["timeframe"]]
         hit = self.bars.get(key)  # (fetched_at, df, wait seconds)
         now = pd.Timestamp.now(tz=IST)
@@ -663,8 +881,8 @@ class Engine:
             if age < hit[2] or (due is not None and now < due and age < 600):
                 return hit[1]
         # drop the still-forming candle NOW: cached, it would later look "closed" while holding only its first seconds
-        df = closed_only(self.data.candles(spec["market"], spec["symbol"], spec["timeframe"], LIVE_DAYS[spec["market"]][spec["timeframe"]]), spec["timeframe"])
-        self.fetches[":".join(key)] = self.fetches.get(":".join(key), 0) + 1
+        df = closed_only(self.data.candles(*key[:3], LIVE_DAYS[spec["market"]][spec["timeframe"]], key[3]), spec["timeframe"])
+        self.fetches[":".join(filter(None, key))] = self.fetches.get(":".join(filter(None, key)), 0) + 1
         old_last = closed_only(hit[1], spec["timeframe"]).index[-1] if hit and len(closed_only(hit[1], spec["timeframe"])) else None
         new_closed = closed_only(df, spec["timeframe"])
         new_last = new_closed.index[-1] if len(new_closed) else None
@@ -688,6 +906,12 @@ class Engine:
             if sid not in running:
                 self.last_bar.pop(sid)
         open_by = {}
+        for t in self.store.open_trades("pending"):  # live entry sent, answer unknown: ask the broker side again
+            open_by[t["strategy_id"]] = t
+            try:
+                self._resolve_pending(t, running.get(t["strategy_id"]))
+            except Exception as e:
+                self.log(t["username"], t["strategy_name"], t["strategy_id"], f"ERROR: live entry still unconfirmed ({e})")
         for t in self.store.open_trades():
             s = running.get(t["strategy_id"])
             if not s:
@@ -697,14 +921,15 @@ class Engine:
             try:
                 if t.get("exit_req"):
                     self._close(t, None, "exited by user")
-                    open_by.pop(t["strategy_id"])
+                    if self.store.get_trade(t["id"])["status"] == "closed":  # a live exit may still be retrying
+                        open_by.pop(t["strategy_id"])
                 else:
                     self._manage(s, t, now)
             except Exception as e:
                 self._err(s, f"exit check failed: {e}")
         for sid, s in running.items():
             spec = s["spec"]
-            if spec["market"] == "india" and not self._india_open(now):
+            if spec["market"] == "india" and not self._india_open(now, spec):
                 self.note(sid, "market closed")
                 continue
             try:
@@ -721,7 +946,8 @@ class Engine:
             return
         last = df.index[-1]
         lag = self.lag_minutes(df, spec["timeframe"])
-        if spec["market"] == "crypto" or "09:20" <= now.strftime("%H:%M") <= "15:30":
+        warn_from = "09:05" if spec["instrument"] == "commodity" else "09:20"  # options/stocks: unchanged 09:20
+        if spec["market"] == "crypto" or warn_from <= now.strftime("%H:%M") <= session(spec)[1]:
             if not lag or lag < 2 * TF_MIN[spec["timeframe"]]:
                 self._lag_warned.discard(s["id"])
             elif s["id"] not in self._lag_warned:
@@ -735,6 +961,9 @@ class Engine:
             return
         self.last_bar[s["id"]] = last
         sig = {side: bool(signal(df, spec[f"entry_{side}"], spec["market"]).iloc[-1]) for side in ("long", "short")}
+        if pos and pos["status"] == "pending":
+            self.note(s["id"], "💰 LIVE entry sent - waiting for the broker's answer")
+            return
         if pos:
             if spec["exit_on_opposite"] and sig["short" if pos["side"] == "long" else "long"]:
                 self._close(pos, None, "opposite signal")
@@ -758,29 +987,178 @@ class Engine:
             say(f"no signal on the {last.strftime('%H:%M')} candle")
             return
         spot = self.data.chart_price(spec)
-        c = self.data.pick_contract(spec, side, spot)
-        px = self.data.contract_price(c)
-        p0 = px if basis_of(spec) == "instrument" else spot
-        lv = levels(spec, side, p0, df.iloc[-1], float(_atr(df, 14).iloc[-1]))
-        units = spec["quantity"] * c["units_per_qty"]
         sq = squareoff_at(pd.Timestamp(now), spec.get("squareoff_time"))
-        self.store.insert_trade({
-            "inst": instrument_side(spec, side)[0], "squareoff_at": sq.isoformat() if sq is not None else None,
-            "strategy_id": s["id"], "username": s["username"], "strategy_name": s["name"], "market": spec["market"],
-            "side": side, "contract": json.dumps(c), "qty": spec["quantity"], "units": units,
-            "entry_time": now.strftime("%Y-%m-%d %H:%M:%S"), "entry_px": px, "basis": lv["basis"], "sign": lv["sign"],
-            "p0": p0, "sl": lv["sl"], "target": lv["target"], "last_px": px, "last_basis_px": p0, "status": "open",
-            "currency": "INR" if spec["market"] == "india" else "USD"})
-        what = ("BUY" if instrument_side(spec, side)[0] > 0 else "SELL")
-        size = f"{spec['quantity']} {'lot' if spec['market'] == 'india' else 'contract'}(s) = {units:g}"
-        say(f"PAPER order ENTRY {what} {c['label']} {size} @ {px:g} · SL {lv['sl']:.2f} · target "
-            + (f"{lv['target']:.2f}" if lv["target"] is not None else "none") + f" ({lv['basis']} price) · {side} signal on the {last.strftime('%H:%M')} candle")
+        want_live = bool(s.get("live")) and self.live is not None
+        base = {"squareoff_at": sq.isoformat() if sq is not None else None, "strategy_id": s["id"], "username": s["username"],
+                "strategy_name": s["name"], "market": spec["market"], "side": side, "qty": spec["quantity"],
+                "entry_time": now.strftime("%Y-%m-%d %H:%M:%S"), "status": "pending" if want_live else "open",
+                "mode": "live" if want_live else "paper", "currency": "INR" if spec["market"] == "india" else "USD"}
+        atr = float(_atr(df, 14).iloc[-1])
+        if spec.get("legs"):
+            t, req = self._legs_entry(spec, side, spot, df.iloc[-1], atr)
+        else:
+            c = self.data.pick_contract(spec, side, spot)
+            px = self.data.contract_price(c)
+            p0 = px if basis_of(spec) == "instrument" else spot
+            lv = levels(spec, side, p0, df.iloc[-1], atr)
+            units = spec["quantity"] * c["units_per_qty"]
+            inst = instrument_side(spec, side)[0]
+            hedge = None
+            if want_live:
+                if spec["market"] == "crypto" and spec["instrument"] == "option" and inst < 0:
+                    return self._err(s, "LIVE: crypto option selling isn't supported with real money - turn the Live switch off")
+                if spec["market"] == "india" and spec["instrument"] == "option" and inst < 0:
+                    hedge = self.data.pick_contract(spec, side, spot, extra_otm=HEDGE_OTM_STEPS)
+            mlegs = [("buy" if inst > 0 else "sell", c, px)]
+            if hedge:
+                mlegs.insert(0, ("buy", hedge, self._price_or(hedge, 0.0)))
+            margin, mnote = self._margin(spec, mlegs, spec["quantity"] * c["lot"] if "lot" in c else units)
+            t = {"inst": inst, "contract": json.dumps(c), "units": units, "entry_px": px, "basis": lv["basis"], "sign": lv["sign"],
+                 "p0": p0, "sl": lv["sl"], "target": lv["target"], "last_px": px, "last_basis_px": p0,
+                 "hedge": json.dumps({"contract": hedge}) if hedge else None, "margin": margin, "margin_note": mnote}
+            req = live_request(spec, side, c, hedge, units, px, lv, spot) if want_live else None
+        t = {**base, **t}
+        tid = self.store.insert_trade(t)
+        why = f"{side} signal on the {last.strftime('%H:%M')} candle"
+        if not want_live:
+            return self._entry_msg(s, t, "PAPER", why)
+        c, inst = json.loads(t["contract"]), t["inst"]
+        say(f"LIVE order sending {'LEGS' if t.get('legs') else 'BUY' if inst > 0 else 'SELL'} {c['label']} to the broker · {why}")
+        try:
+            res = self.live.call(s["username"], spec["market"], "enter", {**req, "tid": tid})
+        except Exception as e:  # timeout / service down: maybe placed, maybe not — never guess
+            return self._err(s, f"LIVE entry answer not received ({e}) - checking with the broker")
+        self._apply_entry(s, {**t, "id": tid}, res, why)
+
+    def _price_or(self, c, default):
+        try:
+            return self.data.contract_price(c)
+        except Exception:
+            return default
+
+    def _margin(self, spec, legs, qty):
+        """(amount, note) for the trades table; never blocks an entry."""
+        try:
+            return self.data.margin(spec, legs, qty)
+        except Exception as e:
+            return None, f"margin unavailable ({str(e)[:80]})"
+
+    def _legs_entry(self, spec, side, spot, bar, atr):
+        """Multi-leg trade row + the live request. Its price is the NET premium (bought minus sold), inst +1."""
+        legs = []
+        for l in spec["legs"]:
+            c = self.data.pick_contract(spec, side, spot, leg=l)
+            px = self.data.contract_price(c)
+            legs.append({**l, "contract": c, "entry_px": px, "last_px": px, "units": spec["quantity"] * c["units_per_qty"]})
+        units = max(l["units"] for l in legs)
+        net = round(net_px(legs, [l["entry_px"] for l in legs]), 4)
+        p0 = 0.0 if basis_of(spec) == "pnl" else spot
+        lv = levels(spec, side, p0, bar, atr)
+        margin, mnote = self._margin(spec, [(l["action"], l["contract"], l["entry_px"]) for l in legs], units)
+        first = next(l["contract"] for l in legs if l["action"] == "buy")  # View chart opens a bought leg
+        label = " ".join(f"{'+' if l['action'] == 'buy' else '−'}{l['contract']['label']}" for l in legs)
+        t = {"inst": 1, "contract": json.dumps({**first, "label": label}), "units": units, "entry_px": net, "basis": lv["basis"],
+             "sign": lv["sign"], "p0": p0, "sl": lv["sl"], "target": lv["target"], "last_px": net, "last_basis_px": p0,
+             "legs": json.dumps(legs), "margin": margin, "margin_note": mnote}
+        req = {"kind": "legs", "segment": "option", "qty": int(units), "ltp": max(net, 0),
+               "legs": [{"symbol": l["contract"]["tradingsymbol"], "token": l["contract"]["token"], "exch": l["contract"]["exch"],
+                         "action": l["action"]} for l in legs]}
+        return t, req
+
+    @staticmethod
+    def _lp(t, **kw):
+        """Payload for status / exit of a live trade (multi-leg trades say so)."""
+        return {"tid": t["id"], **({"legs": True} if t.get("legs") else {}), **kw}
+
+    def _entry_msg(self, s, t, mode, why):
+        c = json.loads(t["contract"])
+        what = f"{len(json.loads(t['legs']))}-LEG" if t.get("legs") else "BUY" if t["inst"] > 0 else "SELL"
+        size = f"{t['qty']} {'lot' if t['market'] == 'india' else 'contract'}(s) = {t['units']:g}"
+        cur = "₹" if t["market"] == "india" else "$"
+        lvl = (lambda v: f"{cur}{v:+.0f}") if t["basis"] == "pnl" else (lambda v: f"{v:.2f}")
+        m = t.get("margin")
+        msg = (f"{mode} order ENTRY {what} {c['label']} {size} @ {t['entry_px']:g}{' net' if t.get('legs') else ''} · SL {lvl(t['sl'])} · target "
+               + (lvl(t["target"]) if t["target"] is not None else "none")
+               + f" ({'net P&L' if t['basis'] == 'pnl' else t['basis'] + ' price'})"
+               + (f" · margin {cur}{m:,.0f}" if m else f" · margin {t['margin_note']}" if t.get("margin_note") else "") + f" · {why}")
+        self.note(s["id"], msg)
+        self.log(s["username"], s["name"], s["id"], msg)
+
+    def _apply_entry(self, s, t, res, why):
+        """The service's answer to a live entry: paper (With money off), live (filled), or error (not placed)."""
+        mode = res.get("mode")
+        if mode == "paper":
+            self.store.update_trade(t["id"], status="open", mode="paper")
+            return self._entry_msg(s, {**t, "mode": "paper"}, "PAPER", why + " · Live switch is on but the account's With money is off")
+        if mode != "live":
+            self.store.update_trade(t["id"], status="failed", exit_reason=str(res.get("message"))[:300])
+            return self._err(s, f"LIVE entry not placed: {res.get('message')}")
+        spec = s["spec"]
+        if t.get("legs"):
+            return self._apply_legs_entry(s, t, res, why)
+        c = json.loads(t["contract"])
+        avg = float(res.get("avg") or 0) or t["entry_px"]
+        filled = float(res.get("filled") or 0)
+        # India: the broker fills order units (option/stock qty = P&L units; MCX x per_unit); crypto: contracts
+        units = filled * c.get("per_unit", 1) if t["market"] == "india" else filled * c["units_per_qty"]
+        upd = {"status": "open", "entry_px": avg, "last_px": avg, "units": units}
+        if t["basis"] == "instrument" and "stoploss" in spec:  # levels from the real fill, not the LTP the signal saw
+            lv = levels(spec, t["side"], avg, None, 0)
+            upd.update(p0=avg, sl=lv["sl"], target=lv["target"], last_basis_px=avg)
+        if t.get("hedge") and res.get("hedge_avg"):
+            h = json.loads(t["hedge"])
+            h.update(entry_px=float(res["hedge_avg"]), units=float(res.get("hedge_filled") or units))
+            upd["hedge"] = json.dumps(h)
+        if res.get("margin"):
+            upd.update(margin=float(res["margin"]), margin_note="broker margin")
+        self.store.update_trade(t["id"], **upd)
+        self._entry_msg(s, {**t, **upd}, "💰 LIVE", why)
+
+    def _apply_legs_entry(self, s, t, res, why):
+        """Live multi-leg fill: each leg's own filled qty and average price (a sell leg may be under-filled)."""
+        legs = json.loads(t["legs"])
+        for f in res.get("legs") or []:
+            l = legs[int(f["i"])]
+            l["units"] = float(f.get("filled") or 0)
+            l["entry_px"] = l["last_px"] = float(f.get("avg") or 0) or l["entry_px"]
+        units = max(l["units"] for l in legs)
+        if units <= 0:
+            self.store.update_trade(t["id"], status="failed", exit_reason="live legs reported with no fill")
+            return self._err(s, "LIVE entry: no leg filled")
+        net = round(net_px(legs, [l["entry_px"] for l in legs]), 4)
+        upd = {"status": "open", "entry_px": net, "last_px": net, "units": units, "legs": json.dumps(legs)}
+        if res.get("margin"):
+            upd.update(margin=float(res["margin"]), margin_note="broker margin")
+        self.store.update_trade(t["id"], **upd)
+        self._entry_msg(s, {**t, **upd}, "💰 LIVE", why)
+
+    def _resolve_pending(self, t, s):
+        st = self.live.call(t["username"], t["market"], "status", self._lp(t))
+        if st.get("open"):
+            if s is None:  # strategy stopped meanwhile: record it open (signal's levels), the open-trade loop exits it
+                s = {"id": t["strategy_id"], "username": t["username"], "name": t["strategy_name"], "spec": {"market": t["market"]}}
+            return self._apply_entry(s, t, {"mode": "live", "avg": st.get("avg"), "filled": st.get("filled"),
+                                            "hedge_avg": st.get("hedge_avg"), "legs": st.get("legs")}, "entry confirmed after a lost answer")
+        age = (datetime.datetime.now(IST) - datetime.datetime.strptime(t["entry_time"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=IST)).total_seconds()
+        if st.get("missing") and age > PENDING_GIVE_UP:
+            self.store.update_trade(t["id"], status="failed", exit_reason="live entry never reached the broker")
+            self.log(t["username"], t["strategy_name"], t["strategy_id"], "LIVE entry was not placed at the broker (no record after 5 min)")
+        elif not st.get("missing"):  # recorded but already closed at the broker
+            self.store.update_trade(t["id"], status="open", entry_px=float(st.get("avg") or t["entry_px"]))
+            self._close(self.store.get_trade(t["id"]), st.get("price"), st.get("message") or "closed at broker")
 
     def _manage(self, s, t, now):
         spec = s["spec"]
         c = json.loads(t["contract"])
-        px = self.data.contract_price(c)
-        bpx = px if t["basis"] == "instrument" else self.data.chart_price(spec)
+        legs = json.loads(t["legs"]) if t.get("legs") else None
+        if legs:
+            for l in legs:
+                l["last_px"] = self.data.contract_price(l["contract"])
+            px = net_px(legs, [l["last_px"] for l in legs])
+            bpx = (px - t["entry_px"]) * t["units"] if t["basis"] == "pnl" else self.data.chart_price(spec)
+        else:
+            px = self.data.contract_price(c)
+            bpx = px if t["basis"] == "instrument" else self.data.chart_price(spec)
         pos = {"sign": t["sign"], "p0": t["p0"], "sl": t["sl"], "target": t["target"], "trailed": t["trailed"]}
         hit = check_exit(pos, bpx, bpx)
         if hit:
@@ -789,20 +1167,79 @@ class Engine:
             return self._close(t, px, "square-off")
         if c.get("expiry") and now >= datetime.datetime.fromisoformat(c["expiry"]) - OPTION_EXIT_BEFORE_EXPIRY:
             return self._close(t, px, "option expiry")
+        if t.get("mode") == "live" and time.time() - self._live_checked.get(t["id"], 0) >= LIVE_STATUS_EVERY:
+            self._live_checked[t["id"]] = time.time()
+            st = self.live.call(t["username"], t["market"], "status", self._lp(t))
+            if st.get("ok") and not st.get("open"):  # broker stoploss filled, or closed in the broker app
+                return self._record_close(t, st.get("price") or px, st.get("message") or "closed at broker", st.get("hedge_price"),
+                                          st.get("legs"))
+        old_sl = pos["sl"]
         trail(pos, bpx, spec.get("trailing"))
-        self.store.update_trade(t["id"], last_px=px, last_basis_px=bpx, sl=pos["sl"], trailed=int(bool(pos.get("trailed"))))
+        self.store.update_trade(t["id"], last_px=px, last_basis_px=bpx, sl=pos["sl"], trailed=int(bool(pos.get("trailed"))),
+                                **({"legs": json.dumps(legs)} if legs else {}))
+        if t.get("mode") == "live" and t["market"] == "india" and t["basis"] == "instrument" and pos["sl"] != old_sl:
+            self.live.call(t["username"], t["market"], "sync-sl", {"tid": t["id"], "sl_points": round(abs(t["entry_px"] - pos["sl"]), 2)})
         live = (px - t["entry_px"]) * t["units"] * t["inst"]
-        self.note(s["id"], f"in trade · {c['label']} · P&L {live:+.2f}")
+        self.note(s["id"], f"in trade{' 💰 LIVE' if t.get('mode') == 'live' else ''} · {c['label']} · P&L {live:+.2f}")
 
     def _close(self, t, px, reason):
-        if px is None:
+        leg_px = None
+        if t.get("legs"):
+            try:
+                leg_px = [{"i": i, "price": self.data.contract_price(l["contract"])} for i, l in enumerate(json.loads(t["legs"]))]
+                px = None
+            except Exception:
+                leg_px = None  # a leg's price unavailable: each leg closes at its last known price
+        elif px is None:
             try:
                 px = self.data.contract_price(json.loads(t["contract"]))
             except Exception:
                 px = t["last_px"]  # price unavailable: close at the last known price
+        if t.get("mode") != "live":
+            return self._record_close(t, px, reason, leg_px=leg_px)
+        if time.time() < self._exit_wait.get(t["id"], 0):
+            return
+        try:
+            r = self.live.call(t["username"], t["market"], "exit", self._lp(t, reason=reason))
+        except Exception as e:
+            r = {"ok": False, "message": str(e)}
+        if not r.get("ok"):  # still open at the broker: keep the trade open and retry (exit_req survives restarts)
+            self._exit_wait[t["id"]] = time.time() + LIVE_EXIT_RETRY
+            self.store.update_trade(t["id"], exit_req=1)
+            msg = f"ERROR: LIVE exit ({reason}) not complete: {r.get('message')} - retrying in {LIVE_EXIT_RETRY}s"
+            self.note(t["strategy_id"], error=msg)
+            return self.log(t["username"], t["strategy_name"], t["strategy_id"], msg)
+        if t.get("legs"):  # each leg's broker fill price where known, else its LTP / last price
+            return self._record_close(t, None, reason, leg_px=[x for x in (r.get("legs") or []) if x.get("price")] or leg_px)
+        self._record_close(t, r.get("price") or px, reason if r.get("price") else f"{reason} ({r.get('message')})", r.get("hedge_price"))
+
+    def _record_close(self, t, px, reason, hedge_px=None, leg_px=None):
+        upd = {}
+        if t.get("legs"):
+            legs = json.loads(t["legs"])
+            for x in leg_px or []:
+                if x.get("price") is not None:
+                    legs[int(x["i"])]["exit_px"] = float(x["price"])
+            for l in legs:
+                l.setdefault("exit_px", l["last_px"])
+            px = round(net_px(legs, [l["exit_px"] for l in legs]), 4)
+            upd["legs"] = json.dumps(legs)
+        elif px is None:
+            px = t["last_px"]
         pnl = (px - t["entry_px"]) * t["units"] * t["inst"]
+        note = ""
+        if t.get("hedge"):
+            h = json.loads(t["hedge"])
+            if h.get("entry_px") is not None and hedge_px:
+                pnl += (float(hedge_px) - h["entry_px"]) * h["units"]  # the hedge is a long option
+                note = f" (incl. hedge {h['contract']['label']} {h['entry_px']:g}→{float(hedge_px):g})"
+            else:
+                note = " (hedge P&L not included - its sale isn't confirmed yet)"
         self.store.update_trade(t["id"], status="closed", exit_px=px, exit_reason=reason, pnl=round(pnl, 4),
-                                exit_time=datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), last_px=px)
-        msg = f"PAPER order EXIT {json.loads(t['contract'])['label']} @ {px:g} · {reason} · P&L {pnl:+.2f} {t['currency']}"
+                                exit_time=datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), last_px=px, **upd)
+        self._live_checked.pop(t["id"], None)
+        self._exit_wait.pop(t["id"], None)
+        mode = "💰 LIVE" if t.get("mode") == "live" else "PAPER"
+        msg = f"{mode} order EXIT {json.loads(t['contract'])['label']} @ {px:g} · {reason} · P&L {pnl:+.2f} {t['currency']}{note}"
         self.note(t["strategy_id"], msg)
         self.log(t["username"], t["strategy_name"], t["strategy_id"], msg)

@@ -6,6 +6,70 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+## 2026-12-01 — Strategy prices from the shared websocket (branch `data_cache`, uncommitted, backend restart pending)
+- Why: engine made one REST getLtpData per open leg every ~5s on the one shared AngelOne account -> 7s connect
+  timeouts ("exit check failed: 502") and "exceeding access rate", worse with every extra strategy/user.
+- live_feed.price(exch_seg, token): subscribes the token on the existing shared websocket on first ask, answers from
+  its latest tick; None (-> server.rest_ltp falls back to REST, as before) on first ask, after a drop, or when the
+  connection had no message for 5s. Token unsubscribed 60s after the last ask; connection closes when nothing
+  (no chart, no lease) needs it. Charts' /ws/live unchanged in behaviour (queues now carry their own loop).
+- server.py rest_ltp uses it first; GET /api/ltp/stats = {ws, rest, subscribed, connected, last_msg_age}.
+- Test: test_live_feed_price.py (fake websocket, offline). test_custom_strategy.py still passes.
+- Activate: restart backend only. Check: /api/ltp/stats "ws" should grow much faster than "rest".
+
+## 2026-12-01 — SECURITY: Vite was serving repo files publicly (branch `data_cache`, uncommitted)
+- The tunneled dev server (app.tradesmartai.in -> 5173) served ANY file under the repo root: users.db, server.py,
+  WORK_LOG.md, logs/backend.log. backend.log holds chetan's live AngelOne bearer token + API key (SmartApi's
+  smartConnect logs full request headers on every failed call). Fixed: `server.fs.deny` in vite.config.js (logs, .venv,
+  *.py, *.db, *.log, *.md, ...) -> 403, app itself still loads. Verified locally and via the public URL.
+- Still to do (user): rotate the AngelOne API key / end the session (exposure window unknown, no access logs).
+
+## 2026-12-01 — My Strategies: multi-leg options + next-week expiry + margin everywhere (branch `data_cache`, both repos, uncommitted, restarts pending)
+- Spec (custom_spec.py): `legs` (India options, 2-4 legs of {action buy|sell, right signal|other, strike}); "signal" = CE on
+  long / PE on short, so one leg list mirrors itself (bull call spread on long = bear put spread on short). Every sold
+  option must be covered by a bought one of the same right (defined risk; naked selling refused). `expiry` current|next.
+  Strikes now ATM, ITM1-3, OTM1-10 (relative to ATM; fixed strikes like 25900 are converted by the AI, never stored).
+  New risk type `money` (multi-leg only): stoploss / target / trailing on the whole position's net P&L (basis "pnl").
+- Engine (strategy_engine.py): a multi-leg trade is ONE row; price = net premium per unit (buys - sells, weighted by each
+  leg's units), inst +1, so P&L = net change x units and every existing table / today-P&L sum works unchanged. Legs JSON in
+  the new `legs` column. Backtest models each leg's premium (delta per strike, still ESTIMATED, no theta/IV).
+- Live (SmartApi/strategy_live.py, kind "legs"): margin of all legs via getMarginApi + guards; all BUY legs first
+  (confirmed), then SELL legs sized to the smallest filled buy; a failed buy or no sell filling -> bought legs sold back.
+  Exit covers sells first; buys are sold only when no short is left; retries continue where it stopped. Leg i =
+  live_orders pos_id -((i+2)*1e9 + tid) - store_exit / main bots never see them. No per-leg broker SL (ponytail: if the
+  engine is down only the broker's intraday square-off closes it; loss stays capped by the hedge). live_trade.py untouched.
+- Margin: every new trade records `margin` + `margin_note` (India: broker getMarginApi on the shared session, wired in
+  server.py; pure buy >= premium; live entries overwrite with the account's own broker margin; crypto option buy =
+  premium, futures = "notional ÷ your DeltaEx leverage"). Shown in: Trading/Crypto Trading strategy table (new Margin
+  column), My Strategies per-strategy Trades table, open-trade line, admin All users' strategies, chart's trade panel.
+  Per strategy "Margin needed per entry" box (draft preview + every saved card): GET /api/strategy/{id}/margin,
+  POST /api/strategy/margin (60s cache). Older trades show "—".
+- Tests: test_custom_strategy.py (+6: legs paper/target/money SL/live fill+exit/uneven fill/backtest+expiry/margin),
+  custom_spec self-check (+legs), SmartApi/test_strategy_live.py (+5 legs, fake broker). All old suites still pass.
+  Frontend builds (vite build to scratch dir). NOT checked in the browser yet.
+- To activate: restart backend server.py (new routes, DB columns auto-added) and every user's ai_order_service.py (the
+  "legs" live kind) - same restarts the 11-30 entry still needs. Then paper-run a spread first, then a supervised 1-lot live test.
+
+## 2026-11-30 — My Strategies: LIVE MONEY (branch `data_cache`, both repos, uncommitted, restarts pending)
+- Real money only when BOTH the strategy's own Live switch (strategies.live, POST /api/strategy/{id}/live) AND the account's
+  With money are on. Engine (strategy_engine.py) holds no broker session: it POSTs /api/strategy-live/<enter|status|exit|sync-sl>
+  to the account's own service — India ai_order_service (SmartApi/strategy_live.py, reuses live_trade.py: guards, fill
+  confirmation, broker SL, hedged selling with hedge 4 strikes further OTM), crypto webviewdataapi (crypto/strategy_live_crypto.py).
+  The service checks withmoney itself -> answers paper / live / error.
+- Trade mode fixed at entry (trades.mode). Live entry inserts the row as `pending` first (pos_id = -trade id in live_orders,
+  never an ordertoken row, so store_exit never manages it); a lost answer is resolved via `status`, never re-sent.
+  Refused entry -> status `failed` (not counted in max trades / shown in trades). Failed live exit -> stays open, exit_req=1,
+  retried every 20s; no new entry while it is open. Broker SL fill / app close seen via `status` every 15s.
+- India long exits sell only the strategy's own qty; refuses entry if the account already holds that contract.
+  ponytail: a live strategy SHORT cover uses live_exit_short (covers the broker's whole short).
+- Crypto: placeOrder.place_order(force_live=True) for strategy exits (reach DeltaEx even if With money was turned off).
+  No exchange-side SL (engine 5s loop only). Crypto option SELLING refused live (DeltaEx option sells here are reduce-only).
+- Trading tab Today's P&L card now includes My Strategies P&L (today only) with a bot + strategies breakdown.
+- Tests: tradingview-clone test_custom_strategy.py (7 new live checks), SmartApi/test_strategy_live.py (10, fake brokers);
+  test_live_trade.py / test_paper_unchanged.py / crypto test_crypto_futures.py still pass.
+- To activate: restart backend server.py, every user's ai_order_service.py and crypto webviewdataapi.py (old services have
+  no /api/strategy-live route -> a strategy with Live ON would get "not placed" errors). Then a supervised 1-lot live test.
+
 ## 2026-11-26 — "My Strategies" tab: AI strategy builder + backtest + paper run (branch `custom_strategy`, worktrees in ~/custom_strategy/, uncommitted)
 - User describes a strategy in plain words; Claude fills a strategy SPEC (never code); custom_spec.validate() (plain code)
   decides if it is complete/safe (on chat, save, start, backtest). Supported: NIFTY/BANKNIFTY/SENSEX options, BTC/ETH

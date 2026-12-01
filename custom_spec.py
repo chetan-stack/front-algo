@@ -11,8 +11,25 @@ SYMBOLS = {
     "india": {"NIFTY": ("option",), "BANKNIFTY": ("option",), "SENSEX": ("option",)},
     "crypto": {"BTC": ("option", "future"), "ETH": ("option", "future"), "XAUT": ("future",)},  # XAUT = gold
 }
+# India, AngelOne, besides the index options above:
+#  - instrument "stock": NSE cash, intraday (MIS), any NSE equity symbol (the engine checks it exists in the scrip master)
+#  - instrument "commodity": MCX futures, nearest expiry. Value = P&L in rupees per 1 rupee move per ORDER UNIT
+#    (order qty = lots x scrip-master lotsize). Gold is quoted per 10 g: GOLD lotsize 1 (= 1 kg lot) -> x100,
+#    GOLDM lotsize 100 (= 100 g) -> x0.1; the rest are quoted per lotsize unit -> x1.
+#    ponytail: from MCX contract specs; verify against the broker P&L on the first live trade of each.
+MCX = {"GOLD": 100, "GOLDM": 0.1, "SILVER": 1, "SILVERM": 1, "CRUDEOIL": 1, "CRUDEOILM": 1, "NATURALGAS": 1, "COPPER": 1}
+STOCK_RE = re.compile(r"^[A-Z0-9][A-Z0-9&-]{0,19}$")
+MCX_OPEN, MCX_LAST_ENTRY, MCX_SQUAREOFF = "09:00", "22:45", "23:00"  # before the broker's MCX intraday square-off
+MAX_SHARES = 10000  # stock quantity is in shares
 TIMEFRAMES = ("1m", "3m", "5m", "15m", "1h")
-STRIKES = ("ATM", "ITM1", "OTM1", "OTM2", "OTM3")
+STRIKES = ("ATM", "ITM1", "ITM2", "ITM3", *(f"OTM{i}" for i in range(1, 11)))  # strikes away from ATM, for that option's type
+EXPIRIES = ("current", "next")  # options: nearest expiry, or the one after it (next week)
+# Multi-leg options (India): 2-4 legs, each {"action": buy|sell, "right": signal|other, "strike"}. "signal" = CE on a long
+# signal / PE on a short one, "other" = the opposite type, so one leg list mirrors itself for direction "both"
+# (bull call spread on long = bear put spread on short). Every sell leg must be covered by a buy leg of the same type
+# (defined risk). Risk is managed on the whole position: stoploss "money" (net P&L in rupees) or atr/candle on the index.
+RIGHTS = ("signal", "other")
+MAX_LEGS = 4
 DAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 OPS = (">", "<", ">=", "<=", "crosses_above", "crosses_below")
 # indicator -> needs a period
@@ -28,13 +45,14 @@ INDICATORS = {
     "orb_high": True, "orb_low": True,  # period = opening-range minutes
     "value": False,  # a plain number in "value"
 }
-SL_TYPES = ("points", "percent", "atr", "candle")  # candle = beyond the signal candle's low/high, value = buffer points
-TARGET_TYPES = ("points", "percent", "rr", "none")  # rr = multiple of the stoploss distance
+SL_TYPES = ("points", "percent", "atr", "candle", "money")  # candle = beyond the signal candle's low/high, value = buffer points
+TARGET_TYPES = ("points", "percent", "rr", "none", "money")  # rr = multiple of the stoploss distance
+# money = net P&L of the whole position (rupees / USD): multi-leg only, where one premium has no meaning
 NO_VOLUME_INDIA = ("volume", "volume_avg", "vwap")  # index candles carry no volume
 INDIA_OPEN, INDIA_LAST_ENTRY, INDIA_SQUAREOFF = "09:15", "15:00", "15:10"
 MAX_QTY = 50  # lots / contracts per order
 DEFAULTS = {"days": list(DAYS[:5]), "max_trades_per_day": 3, "max_loss_per_day": None, "exit_on_opposite": False,
-            "trailing": None, "strike": None, "option_action": "buy"}
+            "trailing": None, "strike": None, "option_action": "buy", "expiry": "current", "legs": None}
 
 _num = {"type": ["number", "null"]}
 _operand = {"type": "object", "required": ["ind"], "properties": {
@@ -47,10 +65,13 @@ _rules = {"type": ["object", "null"], "required": ["mode", "conditions"], "prope
 SPEC_SCHEMA = {"type": "object", "properties": {
     "name": {"type": "string"},
     "market": {"enum": ["india", "crypto"]},
-    "symbol": {"enum": sorted({s for m in SYMBOLS.values() for s in m})},
-    "instrument": {"enum": ["option", "future"]},
+    "symbol": {"type": "string"},  # index/crypto names, MCX names, or an NSE stock symbol — validate() checks
+    "instrument": {"enum": ["option", "future", "stock", "commodity"]},
     "option_action": {"enum": ["buy", "sell"]},
     "strike": {"enum": [*STRIKES, None]},
+    "expiry": {"enum": list(EXPIRIES)},
+    "legs": {"type": ["array", "null"], "items": {"type": "object", "required": ["action", "right", "strike"], "properties": {
+        "action": {"enum": ["buy", "sell"]}, "right": {"enum": list(RIGHTS)}, "strike": {"enum": list(STRIKES)}}}},
     "direction": {"enum": ["long", "short", "both"]},
     "timeframe": {"enum": list(TIMEFRAMES)},
     "entry_long": _rules, "entry_short": _rules,
@@ -121,6 +142,28 @@ def _rules_ok(rules, side, errors):
     return {"mode": rules["mode"], "conditions": out}
 
 
+def _legs_ok(legs, market, errors):
+    if market != "india":
+        errors.append("multi-leg options are India (NIFTY/BANKNIFTY/SENSEX) only")
+        return None
+    if not (isinstance(legs, list) and 2 <= len(legs) <= MAX_LEGS):
+        errors.append(f"a multi-leg strategy needs 2 to {MAX_LEGS} legs")
+        return None
+    out = []
+    for i, l in enumerate(legs, 1):
+        if not (isinstance(l, dict) and l.get("action") in ("buy", "sell") and l.get("right") in RIGHTS and l.get("strike") in STRIKES):
+            errors.append(f"leg {i} needs action buy/sell, right signal/other and a strike ({', '.join(STRIKES)})")
+            return None
+        out.append({"action": l["action"], "right": l["right"], "strike": l["strike"]})
+    if len({(l["right"], l["strike"]) for l in out}) != len(out):
+        errors.append("two legs use the same option")
+    for r in RIGHTS:
+        b = sum(l["right"] == r and l["action"] == "buy" for l in out)
+        if sum(l["right"] == r and l["action"] == "sell" for l in out) > b:
+            errors.append(f"every sold {r} option needs a bought {r} option as its hedge (unlimited-risk selling is not allowed)")
+    return out
+
+
 def validate(spec):
     """(clean_spec, errors). clean_spec has only known fields, defaults filled; use it only when errors == []."""
     if not isinstance(spec, dict):
@@ -130,20 +173,40 @@ def validate(spec):
     clean = {"name": str(s.get("name") or "").strip()[:60] or "My strategy"}
 
     market, symbol, inst = s.get("market"), s.get("symbol"), s.get("instrument")
+    if isinstance(symbol, str):
+        symbol = symbol.strip().upper()
+        if inst == "stock" and symbol.endswith("-EQ"):
+            symbol = symbol[:-3]
     if market not in SYMBOLS:
         e.append("market must be india or crypto")
+    elif market == "india" and inst == "stock":
+        if not (isinstance(symbol, str) and STOCK_RE.match(symbol)):
+            e.append(f"{symbol!r} is not an NSE stock symbol (like RELIANCE, SBIN, TCS)")
+    elif market == "india" and inst == "commodity":
+        if symbol not in MCX:
+            e.append(f"{symbol!r} is not a supported MCX commodity (supported: {', '.join(MCX)})")
     elif symbol not in SYMBOLS[market]:
         e.append(f"{symbol!r} is not supported for {market} (supported: {', '.join(SYMBOLS[market])})")
     elif inst not in SYMBOLS[market][symbol]:
         e.append(f"{symbol} trades only as: {', '.join(SYMBOLS[market][symbol])}")
     clean.update(market=market, symbol=symbol, instrument=inst)
 
+    legs = s.get("legs")
     if inst == "option":
-        if s.get("strike") not in STRIKES:
-            e.append(f"option strike must be one of {', '.join(STRIKES)}")
-        if s.get("option_action") not in ("buy", "sell"):
-            e.append("option_action must be buy or sell")
-        clean.update(strike=s.get("strike"), option_action=s.get("option_action"))
+        if s.get("expiry") not in EXPIRIES:
+            e.append("expiry must be current or next")
+        clean["expiry"] = s.get("expiry")
+        if legs is not None:
+            clean["legs"] = _legs_ok(legs, market, e)
+        else:
+            if s.get("strike") not in STRIKES:
+                e.append(f"option strike must be one of {', '.join(STRIKES)}")
+            if s.get("option_action") not in ("buy", "sell"):
+                e.append("option_action must be buy or sell")
+            clean.update(strike=s.get("strike"), option_action=s.get("option_action"))
+    elif legs is not None:
+        e.append("legs are only for options")
+    multi = bool(clean.get("legs"))
 
     direction = s.get("direction")
     if direction not in ("long", "short", "both"):
@@ -154,7 +217,7 @@ def validate(spec):
         else:
             clean[f"entry_{side}"] = None
     clean["direction"] = direction
-    if market == "india":
+    if market == "india" and inst == "option":  # stock and MCX candles do have volume
         bad = sorted((_uses(clean["entry_long"]) | _uses(clean["entry_short"])) & set(NO_VOLUME_INDIA))
         if bad:
             e.append(f"{', '.join(bad)} can't be used for India: index candles have no volume")
@@ -164,13 +227,20 @@ def validate(spec):
     clean["timeframe"] = s.get("timeframe")
 
     q = s.get("quantity")
-    if not (isinstance(q, int) and not isinstance(q, bool) and 1 <= q <= MAX_QTY):
+    if inst == "stock":
+        if not (isinstance(q, int) and not isinstance(q, bool) and 1 <= q <= MAX_SHARES):
+            e.append(f"quantity must be a whole number of shares, 1 to {MAX_SHARES}")
+    elif not (isinstance(q, int) and not isinstance(q, bool) and 1 <= q <= MAX_QTY):
         e.append(f"quantity must be a whole number of lots/contracts, 1 to {MAX_QTY}")
     clean["quantity"] = q
 
     sl = s.get("stoploss")
     if not isinstance(sl, dict) or sl.get("type") not in SL_TYPES:
         e.append("a stoploss is required (points, percent, atr multiple or signal candle)")
+    elif multi and sl["type"] in ("points", "percent"):
+        e.append("multi-leg stoploss must be money (net loss of the whole position) or atr/candle on the index")
+    elif not multi and sl["type"] == "money":
+        e.append("money stoploss is only for multi-leg strategies (use points or percent)")
     elif sl["type"] == "candle":
         buf = sl.get("value") or 0
         if not isinstance(buf, (int, float)) or buf < 0:
@@ -196,13 +266,19 @@ def validate(spec):
         if not (tr or clean["exit_on_opposite"]):
             e.append("no target needs a trailing stoploss or exit on opposite signal")
         tg = {"type": "none", "value": None}
+    elif tg["type"] == "money" and not (multi and isinstance(sl, dict) and sl.get("type") == "money"):
+        e.append("money target needs a multi-leg strategy with a money stoploss")
+    elif multi and isinstance(sl, dict) and sl.get("type") == "money" and tg["type"] in ("points", "percent"):
+        e.append("with a money stoploss the target must be money, rr or none")
     elif not _pos(tg.get("value")) or (tg["type"] == "rr" and not 0.5 <= tg["value"] <= 10):
         e.append("target value must be > 0 (risk:reward between 0.5 and 10)")
     clean["target"] = tg if isinstance(tg, dict) else None
 
     start, end, sq = (s.get(k) for k in ("start_time", "end_time", "squareoff_time"))
+    mcx = market == "india" and inst == "commodity"
+    hours = (MCX_OPEN, MCX_LAST_ENTRY, MCX_SQUAREOFF) if mcx else (INDIA_OPEN, INDIA_LAST_ENTRY, INDIA_SQUAREOFF)
     if market == "india":
-        start, end, sq = start or "09:20", end or INDIA_LAST_ENTRY, sq or INDIA_SQUAREOFF
+        start, end, sq = start or ("09:05" if mcx else "09:20"), end or hours[1], sq or hours[2]
     else:
         start, end = start or "00:00", end or "23:59"
     for label, t in (("start time", start), ("end time", end), ("square-off time", sq)):
@@ -212,8 +288,8 @@ def validate(spec):
         if start >= end:
             e.append("start time must be before end time")
         if market == "india":
-            start, end = max(start, INDIA_OPEN), min(end, INDIA_LAST_ENTRY)
-            sq = min(sq, INDIA_SQUAREOFF) if isinstance(sq, str) and _TIME.match(sq) else INDIA_SQUAREOFF
+            start, end = max(start, hours[0]), min(end, hours[1])
+            sq = min(sq, hours[2]) if isinstance(sq, str) and _TIME.match(sq) else hours[2]
     clean.update(start_time=start, end_time=end, squareoff_time=sq)
 
     days = s.get("days")
@@ -275,4 +351,40 @@ if __name__ == "__main__":
     assert err == [] and c["squareoff_time"] is None and c["start_time"] == "00:00" and "strike" not in c, (c, err)
     c, err = validate({**good, "direction": "long"})
     assert err == [] and c["entry_short"] is None
+    # stocks: any NSE symbol, shares, volume allowed, NSE hours
+    vol = {"mode": "all", "conditions": [{"left": {"ind": "close"}, "op": ">", "right": {"ind": "vwap"}}]}
+    c, err = validate({**good, "symbol": "reliance-eq", "instrument": "stock", "strike": None, "quantity": 500, "entry_short": vol})
+    assert err == [] and c["symbol"] == "RELIANCE" and "strike" not in c and c["squareoff_time"] == "15:10", (c, err)
+    bad({"symbol": "RELIANCE"}, "not supported for india")  # still not an index option
+    bad({"symbol": "BAD SYMBOL", "instrument": "stock"}, "not an NSE stock")
+    bad({"symbol": "SBIN", "instrument": "stock", "quantity": 20000}, "shares")
+    # MCX: listed commodities only, lots, evening hours capped at 22:45 / 23:00
+    c, err = validate({**good, "symbol": "gold", "instrument": "commodity", "strike": None, "entry_short": vol,
+                       "start_time": "09:00", "end_time": "23:20", "squareoff_time": "23:25"})
+    assert err == [] and (c["symbol"], c["start_time"], c["end_time"], c["squareoff_time"]) == ("GOLD", "09:00", "22:45", "23:00"), (c, err)
+    c, err = validate({**good, "symbol": "CRUDEOIL", "instrument": "commodity", "strike": None, "start_time": None, "end_time": None,
+                       "squareoff_time": None})
+    assert err == [] and (c["start_time"], c["end_time"], c["squareoff_time"]) == ("09:05", "22:45", "23:00"), c
+    bad({"symbol": "WHEAT", "instrument": "commodity"}, "not a supported MCX")
+    # multi-leg: bear put spread on a short signal (= bull call spread on long), money risk, next-week expiry
+    bps = {**good, "strike": None, "expiry": "next", "legs": [{"action": "buy", "right": "signal", "strike": "ITM1"},
+           {"action": "sell", "right": "signal", "strike": "OTM3"}], "stoploss": {"type": "money", "value": 2000},
+           "target": {"type": "money", "value": 4000}}
+    c, err = validate(bps)
+    assert err == [] and c["expiry"] == "next" and len(c["legs"]) == 2 and "strike" not in c, (c, err)
+    c, err = validate({**bps, "target": {"type": "rr", "value": 2}, "stoploss": {"type": "atr", "value": 1.5}})
+    assert err == [], err
+    c, err = validate(good)
+    assert c["expiry"] == "current" and "legs" not in c, c
+    bad({**bps, "legs": bps["legs"][:1]}, "2 to 4 legs")
+    bad({**bps, "legs": [{"action": "sell", "right": "signal", "strike": "ATM"}, {"action": "buy", "right": "other", "strike": "OTM2"}]}, "hedge")
+    bad({**bps, "legs": [{"action": "buy", "right": "signal", "strike": "ATM"}, {"action": "sell", "right": "signal", "strike": "ATM"}]}, "same option")
+    bad({**bps, "stoploss": {"type": "points", "value": 20}}, "multi-leg stoploss")
+    bad({**bps, "target": {"type": "points", "value": 20}}, "money stoploss the target")
+    bad({"stoploss": {"type": "money", "value": 500}}, "only for multi-leg")
+    bad({**bps, "market": "crypto", "symbol": "BTC"}, "India")
+    bad({"expiry": "monthly"}, "expiry")
+    condor = [{"action": "sell", "right": r, "strike": "OTM1"} for r in RIGHTS] + [{"action": "buy", "right": r, "strike": "OTM4"} for r in RIGHTS]
+    assert validate({**bps, "legs": condor})[1] == []
+    bad({"symbol": "GOLD", "instrument": "commodity", "quantity": 51}, "lots/contracts")
     print("custom_spec: all checks passed")

@@ -5,6 +5,7 @@ import AiChat from './AiChat'
 import { useAlerts, latestOrderAlert, OrderAlert, ORDER_ALERT_STYLE } from './orderAlerts'
 import { API, apiFetch } from './api'
 import { CRYPTO_CONTRACT_VALUE, fmtPnl } from './pnl'
+import { sideText, pxText, levelText, basisNote, legsOf, legsTitle, marginText } from './StrategyTrades'
 
 const INTERVALS = ['1m', '5m', '15m', '1h', '4h', '1d']
 const RESOLUTION = { '1m': '1', '5m': '5', '15m': '15', '1h': '60', '4h': '240', '1d': 'D' }
@@ -607,7 +608,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
   }, [paperHere?.id])
 
   async function exitPaper() {
-    if (!window.confirm('Exit this paper trade now at the current price?')) return
+    if (!window.confirm(`Exit this ${paperHere.mode === 'live' ? 'LIVE trade (real sell at the broker)' : 'paper trade'} now at the current price?`)) return
     await apiFetch(`/api/strategy/trades/${paperHere.id}/exit`, { method: 'POST' })
   }
 
@@ -618,7 +619,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
     priceLinesRef.current = []
 
     // paper SL/target on the index chart (basis 'chart') don't belong on the option chart
-    const levels = paperHere ? (paperHere.basis === 'chart' ? null : { entry: paperHere.entry_px, target: paperHere.target, stoploss: paperHere.sl })
+    const levels = paperHere ? (paperHere.basis !== 'instrument' ? null : { entry: paperHere.entry_px, target: paperHere.target, stoploss: paperHere.sl })
       : matchedOrder && computeLevels(matchedOrder)
     if (!levels) return
     priceLinesRef.current.push(
@@ -1089,13 +1090,15 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
         const open = paperHere.status === 'open'
         const pnl = open ? (paperHere.last_px - paperHere.entry_px) * paperHere.units * paperHere.inst : paperHere.pnl
         const row = { display: 'flex', justifyContent: 'space-between', marginBottom: 6 }
-        return <FloatPanel title="Paper trade" style={{ top: 44, right: 8, width: 240 }}>
+        return <FloatPanel title={paperHere.mode === 'live' ? '💰 Live strategy trade' : 'Paper trade'} style={{ top: 44, right: 8, width: 240 }}>
           <div style={{ background: '#1e222d', border: '1px solid #2a2e39', borderRadius: '0 0 6px 6px', padding: 10, fontSize: 12, color: '#d1d4dc' }}>
-            <div style={row}><b>{paperHere.strategy_name}</b><span style={{ color: paperHere.inst > 0 ? '#26a69a' : '#ef5350' }}>{paperHere.inst > 0 ? 'buy' : 'sell'} ×{paperHere.qty}</span></div>
+            <div style={row}><b>{paperHere.strategy_name}</b><span style={{ color: paperHere.inst > 0 ? '#26a69a' : '#ef5350' }}>{sideText(paperHere).toLowerCase()} ×{paperHere.qty}</span></div>
             <div style={row}><span style={{ color: '#787b86' }}>P&amp;L {open ? '(live)' : ''}</span>
               <b style={{ color: profitColor(pnl) }}>{fmtPnl(pnl, market, paperHere.symbol)}</b></div>
-            <div style={{ color: '#787b86', marginBottom: 6 }}>Entry {paperHere.entry_px} · Now {open ? paperHere.last_px : paperHere.exit_px}</div>
-            <div style={{ color: '#787b86', marginBottom: 8 }}>SL {Number(paperHere.sl).toFixed(2)} · Target {paperHere.target != null ? Number(paperHere.target).toFixed(2) : '—'}{paperHere.basis === 'chart' ? ' (index)' : ''}</div>
+            <div style={{ color: '#787b86', marginBottom: 6 }}>Entry {pxText(paperHere, paperHere.entry_px)} · Now {pxText(paperHere, open ? paperHere.last_px : paperHere.exit_px)}</div>
+            {legsOf(paperHere) && <div style={{ color: '#787b86', marginBottom: 6, whiteSpace: 'pre-line', fontSize: 11 }}>{legsTitle(paperHere)}</div>}
+            <div style={{ color: '#787b86', marginBottom: 6 }}>SL {levelText(paperHere, paperHere.sl)} · Target {levelText(paperHere, paperHere.target)}{paperHere.basis === 'chart' ? ' (index)' : basisNote(paperHere)}</div>
+            <div style={{ color: '#787b86', marginBottom: 8 }}>Margin {marginText(paperHere)}</div>
             <button onClick={exitPaper} disabled={!open} style={{ width: '100%', background: 'transparent', color: '#ef5350', border: '1px solid #ef5350', borderRadius: 4, padding: '4px 0', cursor: 'pointer' }}>
               {open ? 'Exit' : `Exited (${paperHere.exit_reason || ''})`}
             </button>

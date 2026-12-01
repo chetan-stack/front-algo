@@ -67,6 +67,7 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10))
+  const [stratPnl, setStratPnl] = useState(null)  // My Strategies P&L today (paper + live), reported by <StrategyTrades>
   const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7))
   const [config, setConfig] = useState(null)
   const [savingConfig, setSavingConfig] = useState(false)
@@ -337,6 +338,8 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
         const live = !!data.form_data?.withmoney
         const auto = !!data.form_data?.auto_place_order
         const today = parseProfit(data.allprofit)
+        // My Strategies P&L (paper + live) only exists for today; added into Today's card with a breakdown
+        const strat = date === new Date().toISOString().slice(0, 10) ? stratPnl : null
         const total = parseProfit(data.totalProfit)
         const mw = data.monthwisedata
         const winRate = mw?.totalOrder ? Math.round(((mw.totalOrder - mw.stoplossOrder) / mw.totalOrder) * 100) : null
@@ -371,7 +374,7 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
             </div>
             {error && <span style={{ color: '#ef5350', fontSize: 12 }}>{error}</span>}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 170px), 1fr))', gap: 10 }}>
-              {today ? card(date === new Date().toISOString().slice(0, 10) ? "Today's P&L" : `P&L ${date}`, fmt(today.pnl), `${today.orders} orders · ${today.losses} SL${today.brokerage != null ? ` · brokerage ${Math.round(today.brokerage)}` : ''}`, today.pnl >= 0 ? '#26a69a' : '#ef5350', today.pnl >= 0 ? '#26a69a' : '#ef5350')
+              {today ? (() => { const pnl = today.pnl + (strat ?? 0); return card(date === new Date().toISOString().slice(0, 10) ? "Today's P&L" : `P&L ${date}`, fmt(pnl), `${today.orders} orders · ${today.losses} SL${today.brokerage != null ? ` · brokerage ${Math.round(today.brokerage)}` : ''}${strat != null ? ` · bot ${fmt(today.pnl)} + My Strategies ${fmt(strat)}` : ''}`, pnl >= 0 ? '#26a69a' : '#ef5350', pnl >= 0 ? '#26a69a' : '#ef5350') })()
                 : card('Today', data.allprofit ?? '—')}
               {card('Open positions', open, open ? 'managed by the exit bot' : 'nothing open', open ? '#ffb74d' : '#fff')}
               {mw && card(`${monthName} P&L`, fmt(Number(mw.totalProfit) || 0), `${mw.totalOrder} orders · ${mw.stoplossOrder} losing`, (Number(mw.totalProfit) || 0) >= 0 ? '#26a69a' : '#ef5350')}
@@ -848,7 +851,7 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
         </div>
       )}
 
-      <StrategyTrades market={market} onViewOnChart={onViewOnChart} onOpenStrategies={onOpenStrategies} />
+      <StrategyTrades market={market} onTodayPnl={setStratPnl} onViewOnChart={onViewOnChart} onOpenStrategies={onOpenStrategies} />
 
       {!brokerMode && data.storeorder?.length > 0 && (
         <div style={box}>

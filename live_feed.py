@@ -149,8 +149,21 @@ def resolve(symbol):
 # --- one shared SmartAPI websocket connection, fanned out to browser clients ---
 
 _sws = None
-_subs = {}  # token -> {"exchange_type": int, "queues": set[asyncio.Queue]}
+_subs = {}  # token -> {"exchange_type": int, "queues": {asyncio.Queue: its event loop}}
 _connect_lock = threading.Lock()
+
+# --- the same connection also feeds plain (non-async) price lookups: price() ---
+# The strategy engine used to make one REST getLtpData call per open leg every few
+# seconds (all users share one AngelOne account) -> connect timeouts and "exceeding
+# access rate". price() subscribes a token on first use and answers from its latest
+# tick; a token nobody asked about for LEASE_SECS is unsubscribed, and the
+# connection closes once nothing (no chart, no lease) needs it.
+LEASE_SECS = 60
+ALIVE_SECS = 5  # no message at all on the connection for this long = treat it as dead
+_last_tick = {}  # token -> price (rupees), cleared whenever the connection drops
+_last_msg = 0.0  # time.time() of the newest message on the current connection
+_leases = {}  # token -> last time price() asked for it
+_sweeper = None
 
 
 def _login():
@@ -232,11 +245,18 @@ def get_historical_candles(exch_seg, token, interval, from_date, to_date):
                     _rest_obj = None
 
 
-def _on_data(wsapp, message, loop):
-    entry = _subs.get(message.get("token"))
+def _on_data(wsapp, message, sws=None):
+    global _last_msg
+    if sws is not None and sws is not _sws:
+        return  # late tick from an old, replaced connection
+    token = message.get("token")
+    _last_msg = time.time()
+    if token and message.get("last_traded_price") is not None:
+        _last_tick[token] = message["last_traded_price"] / 100
+    entry = _subs.get(token)
     if not entry:
         return
-    for q in list(entry["queues"]):
+    for q, loop in list(entry["queues"].items()):
         loop.call_soon_threadsafe(q.put_nowait, message)
 
 
@@ -247,16 +267,21 @@ def _on_disconnect(sws):
     print("live feed closed")
     if _sws is sws:
         _sws = None
+        _last_tick.clear()  # ticks missed while down: price() falls back to REST until fresh ones arrive
 
 
-def _ensure_connected(loop):
+def _wanted(token, entry):
+    return bool(entry["queues"]) or token in _leases
+
+
+def _ensure_connected(loop=None):  # loop kept for old callers; each queue now carries its own
     global _sws
     with _connect_lock:
         if _sws is not None:
             return
         jwt_token, feed_token, api_key = _login()
         sws = SmartWebSocketV2(jwt_token, api_key, os.environ["SMARTAPI_USER_ID"], feed_token)
-        sws.on_data = lambda wsapp, message: _on_data(wsapp, message, loop)
+        sws.on_data = lambda wsapp, message: _on_data(wsapp, message, sws)
         # The library signals "gave up" via on_error ("Max retry attempt reached")
         # and its own _on_close crashes on this websocket-client version, so our
         # on_close never ran — _sws stayed a dead connection and every subscribe
@@ -273,8 +298,9 @@ def _ensure_connected(loop):
         # Re-subscribe tokens that browser charts are still waiting on from before a
         # reconnect — their queues stay registered in _subs across the drop.
         by_type = {}
-        for token, entry in _subs.items():
-            if entry["queues"]:
+        for token, entry in list(_subs.items()):
+            if _wanted(token, entry):
+                entry["on"] = sws
                 by_type.setdefault(entry["exchange_type"], []).append(token)
         if by_type:
             sws.subscribe("live1", SmartWebSocketV2.LTP_MODE,
@@ -288,10 +314,11 @@ async def subscribe(exchange_type, token):
     if _sws is None:
         await asyncio.to_thread(_ensure_connected, loop)
     queue = asyncio.Queue()
-    entry = _subs.setdefault(token, {"exchange_type": exchange_type, "queues": set()})
-    is_new = not entry["queues"]
-    entry["queues"].add(queue)
-    if is_new:
+    entry = _subs.setdefault(token, {"exchange_type": exchange_type, "queues": {}})
+    is_new = not _wanted(token, entry)
+    entry["queues"][queue] = loop
+    if is_new or entry.get("on") is not _sws:
+        entry["on"] = _sws
         try:
             _sws.subscribe("live1", SmartWebSocketV2.LTP_MODE, [{"exchangeType": exchange_type, "tokens": [token]}])
         except Exception:
@@ -303,25 +330,95 @@ async def subscribe(exchange_type, token):
             try:
                 await asyncio.to_thread(_ensure_connected, loop)
             except Exception:
-                entry["queues"].discard(queue)
-                if not entry["queues"]:
+                entry["queues"].pop(queue, None)
+                if not _wanted(token, entry):
                     _subs.pop(token, None)
                 raise
     return queue
+
+
+def _drop(token):
+    """Forget a token nobody wants any more; close the connection if it was the last."""
+    global _sws
+    entry = _subs.pop(token, None)
+    _last_tick.pop(token, None)
+    sws = _sws
+    if entry and sws:
+        try:
+            sws.unsubscribe("live1", SmartWebSocketV2.LTP_MODE, [{"exchangeType": entry["exchange_type"], "tokens": [token]}])
+        except Exception:
+            pass  # connection already gone; the next reconnect won't include this token
+    if not _subs and sws:
+        _sws = None
+        _last_tick.clear()
+        try:
+            sws.close_connection()
+        except Exception:
+            pass
 
 
 def unsubscribe(token, queue):
     entry = _subs.get(token)
     if not entry:
         return
-    entry["queues"].discard(queue)
-    if not entry["queues"]:
-        del _subs[token]
-        if _sws:
-            try:
-                _sws.unsubscribe("live1", SmartWebSocketV2.LTP_MODE, [{"exchangeType": entry["exchange_type"], "tokens": [token]}])
-            except Exception:
-                pass  # connection already gone; the next reconnect won't include this token
+    entry["queues"].pop(queue, None)
+    if not _wanted(token, entry):
+        _drop(token)
+
+
+def _sweep():
+    while True:
+        time.sleep(15)
+        cutoff = time.time() - LEASE_SECS
+        for token, asked in list(_leases.items()):
+            if asked < cutoff:
+                _leases.pop(token, None)
+                entry = _subs.get(token)
+                if entry and not entry["queues"]:
+                    _drop(token)
+
+
+def _connect_in_background():
+    def run():
+        try:
+            _ensure_connected()  # also subscribes every leased token
+        except Exception as e:
+            print("live feed connect failed:", e)
+    if not _connect_lock.locked():
+        threading.Thread(target=run, daemon=True).start()
+
+
+def price(exch_seg, token):
+    """Latest traded price (rupees) for an NSE/BSE/NFO/BFO token from the shared
+    websocket, or None when it can't be trusted yet (first ask, connection down or
+    silent) - the caller then uses REST. Asking keeps the token subscribed."""
+    global _sws, _sweeper
+    exchange_type = EXCHANGE_TYPE_FO.get(exch_seg) or EXCHANGE_TYPE.get(exch_seg)
+    if exchange_type is None:
+        return None
+    token = str(token)
+    _leases[token] = time.time()
+    if _sweeper is None:
+        _sweeper = threading.Thread(target=_sweep, daemon=True)
+        _sweeper.start()
+    entry = _subs.setdefault(token, {"exchange_type": exchange_type, "queues": {}})
+    sws = _sws
+    if sws is None:
+        _connect_in_background()
+        return None
+    if entry.get("on") is not sws:  # not yet subscribed on THIS connection
+        entry["on"] = sws
+        try:
+            sws.subscribe("live1", SmartWebSocketV2.LTP_MODE, [{"exchangeType": exchange_type, "tokens": [token]}])
+        except Exception:
+            _sws = None  # died without telling us; reconnect re-subscribes every leased token
+            _connect_in_background()
+        return None
+    # ponytail: "alive" = any tick on the connection in ALIVE_SECS (NIFTY options trade every second);
+    # a quiet market or a connection holding only illiquid tokens just falls back to REST.
+    if time.time() - _last_msg > ALIVE_SECS:
+        return None
+    return _last_tick.get(token)
 
 
 def demo():

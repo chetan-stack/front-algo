@@ -1283,6 +1283,13 @@ def historical_candle(exch_seg: str, token: str, interval: str, from_date: str, 
 # feed outage, with every demo bot falling back at once, stays under ltpData's ~10/s.
 _ltp_cache = {}  # token -> (fetched_at, ltp)
 LTP_CACHE_TTL = 2
+_ltp_stats = {"ws": 0, "rest": 0}  # where /api/ltp answers came from, see /api/ltp/stats
+
+
+@app.get("/api/ltp/stats")
+def ltp_stats():
+    return {**_ltp_stats, "subscribed": len(live_feed._subs), "connected": live_feed._sws is not None,
+            "last_msg_age": round(time.time() - live_feed._last_msg, 1) if live_feed._last_msg else None}
 
 
 @app.get("/api/ltp")
@@ -1290,6 +1297,16 @@ def rest_ltp(exch_seg: str, symbol: str, token: str):
     cached = _ltp_cache.get(token)
     if cached and time.time() - cached[0] < LTP_CACHE_TTL:
         return {"success": True, "ltp": cached[1]}
+    try:  # shared websocket first (no REST call); None = not trustworthy yet -> REST below
+        price = live_feed.price(exch_seg, token)
+    except Exception as e:
+        print("live feed price failed:", e)
+        price = None
+    if price is not None:
+        _ltp_stats["ws"] += 1
+        _ltp_cache[token] = (time.time(), price)
+        return {"success": True, "ltp": price}
+    _ltp_stats["rest"] += 1
     try:
         price = float(live_feed._get_rest_session().ltpData(exch_seg, symbol, token)["data"]["ltp"])
     except Exception as e:
@@ -1743,7 +1760,8 @@ app.include_router(claude_ai.router)  # the "AI Chat" tab
 import strategy_builder  # "My Strategies" tab: plain-words strategy -> validated spec
 app.include_router(strategy_builder.make_router(
     str(SMARTAPI_DIR), get_effective_user, india_ltp=lambda exch, sym, tok: rest_ltp(exch, sym, tok)["ltp"],
-    india_candles=live_feed.get_historical_candles, scrip_rows=live_feed._fetch_scrip_master))
+    india_candles=live_feed.get_historical_candles, scrip_rows=live_feed._fetch_scrip_master,
+    india_margin=lambda positions: live_feed._get_rest_session().getMarginApi({"positions": positions})["data"]["totalMarginRequired"]))
 
 import tts  # human-sounding voice for AI Chat (Kokoro, local)
 app.include_router(tts.router)
