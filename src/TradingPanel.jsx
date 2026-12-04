@@ -128,6 +128,25 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
   const [cryptoResults, setCryptoResults] = useState(null)
   const [cryptoSearchBusy, setCryptoSearchBusy] = useState(false)
 
+  // Adds closed My Strategies trades (by exit day) into the bot's month data, so the month card, win rate and calendar
+  // count both. Strategy endpoint down -> bot numbers only.
+  async function withStrategyMonth(d) {
+    const mw = d.monthwisedata
+    if (!mw?.dailyBreakdown) return d
+    let days = {}
+    try { days = (await (await apiFetch(`/api/strategy/month?market=${market}&month=${month}`)).json()).days || {} } catch { return d }
+    const br = { ...mw.dailyBreakdown }
+    let sp = 0, so = 0, sl = 0
+    for (const [day, v] of Object.entries(days)) {
+      const b = br[day] || { day: new Date(`${day}T00:00:00`).toLocaleDateString('en-US', { weekday: 'long' }), orders: 0, stoplosses: 0, profit: 0 }
+      br[day] = { ...b, orders: b.orders + v.orders, stoplosses: b.stoplosses + v.losses, profit: +((Number(b.profit) || 0) + v.profit).toFixed(2) }
+      sp += v.profit; so += v.orders; sl += v.losses
+    }
+    const sorted = Object.fromEntries(Object.entries(br).sort(([a], [b]) => a.localeCompare(b)))
+    return { ...d, monthwisedata: { ...mw, dailyBreakdown: sorted, botProfit: Number(mw.totalProfit) || 0, strategyProfit: so ? +sp.toFixed(2) : null,
+      totalOrder: mw.totalOrder + so, stoplossOrder: mw.stoplossOrder + sl, totalProfit: +((Number(mw.totalProfit) || 0) + sp).toFixed(2) } }
+  }
+
   const loadSeq = useRef(0)  // only the newest load may update the page (month/date clicked quickly)
   async function load() {
     const seq = ++loadSeq.current
@@ -137,7 +156,7 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
       const client = data?.selectclient?.[0]
       const params = new URLSearchParams({ date, month, ...(client ? { selectclient: client } : {}) })
       const res = await apiFetch(`${prefix}/dashboard?${params}`)
-      const d = await res.json()
+      const d = await withStrategyMonth(await res.json())
       if (seq !== loadSeq.current) return
       if (d.status !== 'success') throw new Error(d.message || 'failed to load')
       setData(d)
@@ -166,7 +185,7 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
     try {
       const client = data?.selectclient?.[0]
       const params = new URLSearchParams({ date, month, ...(client ? { selectclient: client } : {}) })
-      const d = await (await apiFetch(`${prefix}/dashboard?${params}`)).json()
+      const d = await withStrategyMonth(await (await apiFetch(`${prefix}/dashboard?${params}`)).json())
       if (d.status === 'success') setData(d)
     } catch { /* backend restarting — next refresh */ }
   }
@@ -377,7 +396,7 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
               {today ? (() => { const pnl = today.pnl + (strat ?? 0); return card(date === new Date().toISOString().slice(0, 10) ? "Today's P&L" : `P&L ${date}`, fmt(pnl), `${today.orders} orders · ${today.losses} SL${today.brokerage != null ? ` · brokerage ${Math.round(today.brokerage)}` : ''}${strat != null ? ` · bot ${fmt(today.pnl)} + My Strategies ${fmt(strat)}` : ''}`, pnl >= 0 ? '#26a69a' : '#ef5350', pnl >= 0 ? '#26a69a' : '#ef5350') })()
                 : card('Today', data.allprofit ?? '—')}
               {card('Open positions', open, open ? 'managed by the exit bot' : 'nothing open', open ? '#ffb74d' : '#fff')}
-              {mw && card(`${monthName} P&L`, fmt(Number(mw.totalProfit) || 0), `${mw.totalOrder} orders · ${mw.stoplossOrder} losing`, (Number(mw.totalProfit) || 0) >= 0 ? '#26a69a' : '#ef5350')}
+              {mw && card(`${monthName} P&L`, fmt(Number(mw.totalProfit) || 0), `${mw.totalOrder} orders · ${mw.stoplossOrder} losing${mw.strategyProfit != null ? ` · bot ${fmt(mw.botProfit)} + My Strategies ${fmt(mw.strategyProfit)}` : ''}`,(Number(mw.totalProfit) || 0) >= 0 ? '#26a69a' : '#ef5350')}
               {winRate != null && (
                 <div style={{ background: '#1e222d', border: '1px solid #2a2e39', borderRadius: 10, padding: '10px 14px', display: 'flex', alignItems: 'center', gap: 12 }}>
                   <div style={{ width: 52, height: 52, borderRadius: 26, flexShrink: 0, background: `conic-gradient(${winRate >= 50 ? '#26a69a' : '#ef5350'} ${winRate * 3.6}deg, #2a2e39 0)`, display: 'grid', placeItems: 'center' }}>

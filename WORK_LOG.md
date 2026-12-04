@@ -6,6 +6,24 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+## 2026-12-02 — Month P&L includes My Strategies (branch `data_cache`, uncommitted, backend restart pending)
+- GET /api/strategy/month?market=&month=YYYY-MM (strategy_builder.py -> Store.month_pnl): closed strategy trades per
+  exit day. TradingPanel.withStrategyMonth merges it into monthwisedata, so the month card (with bot + My Strategies
+  breakdown), win rate, calendar and table all count both. Open strategy trades are not in it (Today's card has them).
+- Checked: month_pnl totals = raw SQL on a copy of custom_strategy.db; vite build OK. Until restart: bot numbers only.
+- Open trade showed nothing in its strategy Log between ENTRY and EXIT (engine only logged those). _manage now logs
+  "OPEN <contract> @ px (entry) · P&L · SL · target" every 60s (OPEN_LOG_EVERY) and "TRAIL SL moved a -> b". No word
+  "order" in them, so Notifications isn't flooded. test_custom_strategy.py passes. Needs the same backend restart.
+- "ERROR: ... exceeding access rate" in strategy logs at 5-min candle closes (12:30, 12:45, 13:15, 13:50, 14:00): the
+  engine's candle fetch (close +3..9s) collides with every bot's per-minute candle fetch on the ONE shared AngelOne key
+  (backend = chetan's key; demo accounts' own key is different but their candles go via the backend too). The next 5s
+  tick succeeds (12:30:07 error -> 12:30:12 entry), so only ~5s delay. _err now logs it only if it lasts 30s
+  (RATE_LOG_AFTER). Not done: measuring candle calls/min on the shared key to find the real burst source.
+- MCX charts: search "goldm"/"crudeoil" etc. and pick the MCX `<NAME>1!` result. live_feed.resolve() didn't know MCX,
+  so those charts ran on anonymous TradingView (~15 min late). Now MCX:<NAME>1!/2! -> nearest/next FUTCOM token from the
+  scrip master (_resolve_mcx) -> AngelOne candles + websocket ticks. Checked offline: GOLDM1! = GOLDM04DEC26FUT;
+  test_live_feed_price.py passes. Needs the backend restart. Contract list is built once per process (rolls on restart).
+
 ## 2026-12-01 — Strategy prices from the shared websocket (branch `data_cache`, uncommitted, backend restart pending)
 - Why: engine made one REST getLtpData per open leg every ~5s on the one shared AngelOne account -> 7s connect
   timeouts ("exit check failed: 502") and "exceeding access rate", worse with every extra strategy/user.
@@ -16,6 +34,11 @@ pending, so a new session can pick up without the old conversation.
 - server.py rest_ltp uses it first; GET /api/ltp/stats = {ws, rest, subscribed, connected, last_msg_age}.
 - Test: test_live_feed_price.py (fake websocket, offline). test_custom_strategy.py still passes.
 - Activate: restart backend only. Check: /api/ltp/stats "ws" should grow much faster than "rest".
+- Restarted 14:51, verified live (NFO legs 2-4ms from ws, 0 timeouts after). MCX (GOLDM) was still REST-only:
+  added "MCX" to EXCHANGE_TYPE_FO (websocket type 5) - needs one more backend restart.
+- Blank crypto chart fixed (src/Chart.jsx): on a chart re-create (tab switch) the trendline refs still held the OLD
+  chart's series -> removeSeries threw "Value is undefined" -> whole <Chart> unmounted. Cleanup now clears the refs.
+  Found via logs/frontend.log (Vite 8 forwards browser errors there) - check it first for any blank-screen report.
 
 ## 2026-12-01 — SECURITY: Vite was serving repo files publicly (branch `data_cache`, uncommitted)
 - The tunneled dev server (app.tradesmartai.in -> 5173) served ANY file under the repo root: users.db, server.py,

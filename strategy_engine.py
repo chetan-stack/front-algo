@@ -69,8 +69,10 @@ LIVE_DAYS = {"india": {"1m": 3, "3m": 4, "5m": 5, "15m": 10, "1h": 30},
              "crypto": {"1m": 1, "3m": 2, "5m": 3, "15m": 6, "1h": 20}}
 WARMUP = 60  # bars before the first trade (indicators settle)
 LOOP_SECONDS = 5
+RATE_LOG_AFTER = 30  # log a broker rate-limit error only once it has lasted this long (one-off blips retry in 5s)
 OPTION_EXIT_BEFORE_EXPIRY = datetime.timedelta(minutes=30)  # crypto options
 HEDGE_OTM_STEPS = 4  # live India option selling: hedge = same expiry/right, this many strikes further OTM
+OPEN_LOG_EVERY = 60  # seconds between "OPEN ... P&L" log lines of an open trade (strategy Log box)
 LIVE_STATUS_EVERY = 15  # seconds between broker checks of an open live trade (shared broker rate limit)
 LIVE_EXIT_RETRY = 20  # seconds before retrying a live exit that didn't complete
 PENDING_GIVE_UP = 300  # a live entry with no record at the broker after this long = not placed
@@ -728,6 +730,16 @@ class Store:
         with self.db() as c:
             return [dict(r) for r in c.execute(q + " ORDER BY id DESC LIMIT ?", a + [limit])]
 
+    def month_pnl(self, username, market, month):
+        """{YYYY-MM-DD: {profit, orders, losses}} of closed trades by exit day in month 'YYYY-MM'."""
+        q = ("SELECT substr(exit_time,1,10) d, SUM(pnl) p, COUNT(*) n, SUM(pnl<0) l FROM trades"
+             " WHERE username=? AND status='closed' AND pnl IS NOT NULL AND exit_time LIKE ?")
+        a = [username, f"{month}-%"]
+        if market:
+            q, a = q + " AND market=?", a + [market]
+        with self.db() as c:
+            return {r[0]: {"profit": round(r[1], 2), "orders": r[2], "losses": r[3]} for r in c.execute(q + " GROUP BY d", a)}
+
     def request_exit(self, username, tid):
         with self.db() as c:
             return c.execute("UPDATE trades SET exit_req=1 WHERE id=? AND username=? AND status='open'", (tid, username)).rowcount
@@ -804,6 +816,8 @@ class Engine:
         self.store, self.data, self.lock_path, self.log_dir, self.live = store, data, lock_path, log_dir, live
         self._live_checked, self._exit_wait = {}, {}  # trade id -> time of the last broker check / exit retry
         self._last_err = {}
+        self._rate_since = {}  # strategy id -> first "exceeding access rate" of the current run of them
+        self._open_logged = {}  # trade id -> time of the last OPEN status log line
         self._lag_warned = set()
         self.fetches = {}  # "market:symbol:tf" -> candle API calls since start (watch the shared rate limit)
         self.status = {}  # strategy id -> {"note", "error", "checked"}
@@ -850,6 +864,11 @@ class Engine:
     def _err(self, s, msg):
         """Show + log an error, but log the same error only once (the loop retries every 5s)."""
         self.note(s["id"], error=msg)
+        if "exceeding access rate" in msg:  # shared AngelOne account busy at a candle close: the next 5s tick retries
+            first = self._rate_since.setdefault(s["id"], time.time())
+            if time.time() - first < RATE_LOG_AFTER:
+                return
+            msg = f"AngelOne rate limit for {RATE_LOG_AFTER}s+ (shared account busy) - still retrying every {LOOP_SECONDS}s"
         if self._last_err.get(s["id"]) != msg:
             self._last_err[s["id"]] = msg
             self.log(s["username"], s["name"], s["id"], f"ERROR: {msg}")
@@ -935,6 +954,7 @@ class Engine:
             try:
                 self._entries(s, spec, now, open_by.get(sid))
                 self._last_err.pop(sid, None)
+                self._rate_since.pop(sid, None)
             except Exception as e:
                 self._err(s, str(e)[:200])
 
@@ -1181,6 +1201,14 @@ class Engine:
             self.live.call(t["username"], t["market"], "sync-sl", {"tid": t["id"], "sl_points": round(abs(t["entry_px"] - pos["sl"]), 2)})
         live = (px - t["entry_px"]) * t["units"] * t["inst"]
         self.note(s["id"], f"in trade{' 💰 LIVE' if t.get('mode') == 'live' else ''} · {c['label']} · P&L {live:+.2f}")
+        lvl = lambda v: "—" if v is None else f"{v:+.0f} net P&L" if t["basis"] == "pnl" else f"{v:g}"
+        if pos["sl"] != old_sl:
+            self.log(t["username"], t["strategy_name"], t["strategy_id"], f"TRAIL SL moved {lvl(old_sl)} -> {lvl(pos['sl'])}")
+        if time.time() - self._open_logged.get(t["id"], 0) >= OPEN_LOG_EVERY:
+            self._open_logged[t["id"]] = time.time()
+            self.log(t["username"], t["strategy_name"], t["strategy_id"],
+                     f"OPEN {c['label']} @ {px:g}{' net' if legs else ''} (entry {t['entry_px']:g}) · P&L {live:+.2f} {t['currency']}"
+                     f" · SL {lvl(pos['sl'])} · target {lvl(pos['target'])}")
 
     def _close(self, t, px, reason):
         leg_px = None
@@ -1239,6 +1267,7 @@ class Engine:
                                 exit_time=datetime.datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S"), last_px=px, **upd)
         self._live_checked.pop(t["id"], None)
         self._exit_wait.pop(t["id"], None)
+        self._open_logged.pop(t["id"], None)
         mode = "💰 LIVE" if t.get("mode") == "live" else "PAPER"
         msg = f"{mode} order EXIT {json.loads(t['contract'])['label']} @ {px:g} · {reason} · P&L {pnl:+.2f} {t['currency']}{note}"
         self.note(t["strategy_id"], msg)

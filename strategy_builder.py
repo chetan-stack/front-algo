@@ -351,6 +351,11 @@ def make_router(smartapi_dir, effective_user, india_ltp, india_candles, scrip_ro
         return {"strategies": [view(s) for s in store.strategies(user["username"]) if not market or s["spec"]["market"] == market],
                 "trades": store.user_trades(user["username"], market, since)}
 
+    @router.get("/api/strategy/month")
+    def month_pnl(month: str, market: str = None, user=Depends(effective_user)):
+        """Closed My Strategies trades of one month (YYYY-MM), per exit day, for the Trading tabs' month card/calendar."""
+        return {"days": store.month_pnl(user["username"], market, month)}
+
     @router.post("/api/strategy/trades/{tid}/exit")
     def exit_trade(tid: int, user=Depends(effective_user)):
         if not store.request_exit(user["username"], tid):

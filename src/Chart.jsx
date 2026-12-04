@@ -330,7 +330,14 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
       }
     })
 
-    return () => chart.remove()
+    return () => {
+      chart.remove()
+      // Drawings belong to this chart instance. When React re-creates the chart (tab switch /
+      // re-mount), the drawings effect must not try to remove the old ones from the new chart:
+      // removeSeries() of a foreign series throws "Value is undefined" and blanks the whole chart.
+      drawLinesRef.current = []
+      trendSeriesRef.current = {}
+    }
   }, [])
 
   useEffect(() => {

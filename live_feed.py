@@ -5,6 +5,7 @@ master (e.g. crypto, unlisted contracts) — the caller then falls back to
 the existing polling approach.
 """
 import asyncio
+import datetime
 import json
 import os
 import re
@@ -44,7 +45,7 @@ INDEX_TOKENS = {
     ("BSE", "BSX"): "99919000",
 }
 
-EXCHANGE_TYPE_FO = {"NFO": SmartWebSocketV2.NSE_FO, "BFO": SmartWebSocketV2.BSE_FO}
+EXCHANGE_TYPE_FO = {"NFO": SmartWebSocketV2.NSE_FO, "BFO": SmartWebSocketV2.BSE_FO, "MCX": SmartWebSocketV2.MCX_FO}
 
 # TradingView's option symbol (e.g. "NIFTY260818C25000", "BSX260820C81000")
 # spells the underlying, expiry (YYMMDD), right and strike unambiguously —
@@ -129,6 +130,31 @@ def _resolve_option(exchange, sym):
     return (EXCHANGE_TYPE_FO[exch_seg], token) if token else None
 
 
+_mcx_futures = None  # name -> [token, ...] by expiry, still-trading contracts only
+
+
+def _resolve_mcx(sym):
+    """TradingView continuous MCX future 'GOLDM1!' (nearest expiry) / 'GOLDM2!' (next) -> AngelOne FUTCOM token."""
+    global _mcx_futures
+    m = re.fullmatch(r"([A-Z]+)([12])!", sym)
+    if not m:
+        return None
+    if _mcx_futures is None:
+        today, by_name = datetime.date.today(), {}
+        for r in _fetch_scrip_master():
+            if r.get("exch_seg") == "MCX" and r.get("instrumenttype") == "FUTCOM":
+                try:
+                    exp = datetime.datetime.strptime(r["expiry"], "%d%b%Y").date()
+                except (KeyError, ValueError):
+                    continue
+                if exp >= today:
+                    by_name.setdefault(r["name"], []).append((exp, r["token"]))
+        _mcx_futures = {k: [t for _, t in sorted(v)] for k, v in by_name.items()}  # ponytail: built once; stale after a roll until restart
+    tokens = _mcx_futures.get(m.group(1), [])
+    n = int(m.group(2)) - 1
+    return (EXCHANGE_TYPE_FO["MCX"], tokens[n]) if n < len(tokens) else None
+
+
 def resolve(symbol):
     """'NSE:RELIANCE' / 'NSE:NIFTY260818C25000' -> (exchange_type, token),
     or None if not on SmartAPI (caller falls back to polling)."""
@@ -138,6 +164,8 @@ def resolve(symbol):
     option = _resolve_option(exchange, sym)
     if option:
         return option
+    if exchange == "MCX":
+        return _resolve_mcx(sym)
     if exchange not in EXCHANGE_TYPE:
         return None
     if (exchange, sym) in INDEX_TOKENS:

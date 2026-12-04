@@ -78,8 +78,14 @@ def main():
     ws2.tick("111", 16)
     assert lf.price("NFO", "111") == 16
 
+    # MCX (gold etc.) goes through the same connection
+    assert lf.price("MCX", "575011") is None and lf._subs["575011"]["exchange_type"] == 5
+    ws2.tick("575011", 124300)
+    assert lf.price("MCX", "575011") == 124300
+    lf._leases.pop("575011"); lf._drop("575011")
+
     # unknown exchange -> None, never subscribed
-    assert lf.price("MCX", "333") is None and "333" not in lf._subs
+    assert lf.price("NCDEX", "333") is None and "333" not in lf._subs
 
     # lease expiry: token unsubscribed; last one gone -> connection closed
     lf._leases["222"] = 0
