@@ -624,6 +624,57 @@ def my_alerts(limit: int = 300, user=Depends(get_effective_user)):
     return {"success": True, "items": items}
 
 
+# "Ask me before each order" (confirm_orders): a strategy bot waiting for the user's OK
+# writes confirm_request.json in its account dir (SmartApi/order_confirm.py); the app
+# polls this, pops it up, and the answer goes back as confirm_decision.json.
+CONFIRM_BASES = {"india": SMARTAPI_DIR, "crypto": CRYPTO_DIR}
+
+
+def _confirm_dir(user, market):
+    if market not in CONFIRM_BASES:
+        raise HTTPException(404, f"unknown market {market!r}")
+    if market == "crypto" and user["crypto_port"] is None:  # else it falls back to chetan's root
+        return None
+    return _managed_account_dir(CONFIRM_BASES[market], user["username"])
+
+
+@app.get("/api/order-confirm")
+def pending_order_confirms(user=Depends(get_effective_user)):
+    items, history = [], []
+    for market in CONFIRM_BASES:
+        d = _confirm_dir(user, market)
+        if d is None:
+            continue
+        for line in _tail_lines(d / "confirm_history.jsonl", 100) or []:  # outcomes: confirmed/rejected/missed
+            try:
+                history.append({**json.loads(line), "market": market})
+            except ValueError:
+                pass
+        try:
+            req = json.loads((d / "confirm_request.json").read_text())
+        except (OSError, ValueError, TypeError):
+            continue
+        if req.get("expires", 0) > time.time():
+            items.append({**req, "market": market, "now": time.time()})
+    history.sort(key=lambda h: h.get("created", 0), reverse=True)
+    return {"success": True, "items": items, "history": history[:100]}
+
+
+@app.post("/api/order-confirm/{market}/{rid}")
+def answer_order_confirm(market: str, rid: str, payload: dict = Body(...), user=Depends(get_effective_user)):
+    d = _confirm_dir(user, market)
+    try:
+        req = json.loads((d / "confirm_request.json").read_text())
+    except (OSError, ValueError, TypeError):
+        req = {}
+    if req.get("id") != rid or req.get("expires", 0) <= time.time():
+        raise HTTPException(409, "this order request has expired - the bot already skipped it")
+    tmp = d / "confirm_decision.json.tmp"
+    tmp.write_text(json.dumps({"id": rid, "approve": bool(payload.get("approve"))}))
+    os.replace(tmp, d / "confirm_decision.json")
+    return {"success": True}
+
+
 # Any logged-in user's own notifications — same error/order scan as the admin
 # feed above, just scoped to one account instead of every user. Uses
 # get_effective_user so an admin "acting as" someone sees that user's

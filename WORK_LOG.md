@@ -6,6 +6,53 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+## 2026-12-08 — Chart Buy CE/PE "did nothing" (branch `data_cache`, SmartApi uncommitted, restarts pending)
+- Not a placement failure: chetan's 3 clicks (10:27:09, 10:27:31, 10:29:05) all placed PAPER orders (withmoney off):
+  ordertoken ids 4402-4404, NIFTY08DEC2626100CE x325 each @ 91.25 / 84.7 / 84.45, still open, expiry 08-Dec.
+- Why invisible: chart + Trading "Open / recent orders" come from storeorder (auto_trade.json) via pending_orders;
+  live_entry in ai_order_service.py and webviewdataapi.py only inserted ordertoken. storeorder was only written by
+  store_exit's "hold" tick, and store_exit wasn't running, so no order showed and nothing manages target/SL.
+- Fix: both live_entry() now call storeorderbook(symbol, 'buy', 0, 'hold', 'buy', per-index loss/target) at entry
+  (same as storesupportzone). test_live_trade.py stub added (31/31), test_paper_unchanged 3/3, stub check of live_entry.
+- Activate: restart every user's ai_order_service.py and webviewdataapi.py. Existing 3 rows are not backfilled.
+- Not changed: chart buttons have no "already open" guard, so repeated clicks open repeated positions.
+
+## 2026-12-08 — Chart AI Assistant unusable in split layouts (branch `data_cache`, uncommitted, live via Vite)
+- Cause: panel was a fixed 480px at top:44 inside a pane with overflow:hidden; in 2-row layouts the bottom
+  (input, Send, Analyze buttons) was clipped. Also its drag offset (localStorage aiChatPos) is shared by all panes,
+  so a position from a full-width chart could put it fully outside a small pane. Backend /api/ai/chat was fine (200s).
+- Fix: Chart root `containerType: 'size'`; AiChat max size min(75vh, 100cqh - 60px) / min(92vw, 100cqw - 16px)
+  (message list shrinks, controls stay). FloatPanel resets to its default spot when the saved offset is outside its
+  pane (saved value kept). vite build OK; not clicked through in the browser.
+- Known, not changed: chat history is one localStorage key per user (aiChartChat:<user>), shared by all panes'
+  assistants; backend runs max 2 AI answers at once (ai_chat._slots), a 3rd waits up to 60s.
+
+## 2026-12-07 — "Ask me before each order" pop-up (branch `data_cache`, both repos, uncommitted, restarts pending)
+- Trading / Crypto Trading → Bot settings → "Ask me before each order" (`confirm_orders` in auto_trade.json /
+  auto_trade_crypto.json). Off = unchanged auto entries. On = each strategy-bot ENTRY waits for the user's OK.
+- SmartApi/order_confirm.py `ask(cfg, summary, alert)`: writes confirm_request.json in the account dir, waits up to
+  60s (TIMEOUT) for confirm_decision.json with the same id; reject / no answer = entry skipped (alert says which).
+  Blocks that bot's loop while waiting (exit bots are separate processes, unaffected). Exits never ask.
+- Hooks: storesupportzone.py placeemabuyorder + placeoptionsellorder (paper LTP refetched after the OK);
+  crypto/stetergy.py `entry_order()` wraps the 5 entry calls (4 option fns + enter_future). Crypto paper entry
+  price is still the pre-confirm product close / mark price.
+- server.py GET /api/order-confirm, POST /api/order-confirm/{market}/{id} {approve}; src/OrderConfirm.jsx pop-up
+  (polls 2s, beep, countdown, red border when LIVE) mounted in App.jsx over every tab.
+- Missed/answered requests: order_confirm logs every outcome (confirmed/rejected/missed + time) to
+  confirm_history.jsonl in the account dir (last 300); GET /api/order-confirm returns `history`. App shows a
+  "You missed N order requests" card (bottom-right, stays until "Got it", per-browser localStorage oc_seen_<user>,
+  looks back 24h on first use) and Bot settings lists "Order requests" when the switch is on. Every alert text now
+  contains "order", so Notifications/Telegram show them with their time too.
+- NOT covered: My Strategies engine, chart/AI manual orders (already user-initiated).
+- Tests: `python3 SmartApi/order_confirm.py` (self-check), test_crypto_futures.py 35/35 (+1 confirm test),
+  test_live_trade.py, test_paper_unchanged.py pass; vite build OK. Not yet clicked through in the browser.
+- To activate: restart backend (routes), every india + crypto webviewdataapi.py (saves the new setting),
+  storesupportzone / stetergy when next started (admin API).
+
+## 2026-12-07 — Deleted today's losing paper trades (on request)
+- Removed chetan's 3 losing `ordertoken` rows for 2026-12-07 (ids 4401-4403: BANKNIFTY 64200CE -8505, NIFTY 25800CE -5541.25, BANKNIFTY 63800PE -4785). No other user, crypto or My Strategies trades today; none were live.
+- Backup: `SmartApi/backups/before_delete_loss_2026-12-07/`. P&L / win rate for 2026-12-07 no longer reflect the real strategy result.
+
 ## 2026-12-02 — Month P&L includes My Strategies (branch `data_cache`, uncommitted, backend restart pending)
 - GET /api/strategy/month?market=&month=YYYY-MM (strategy_builder.py -> Store.month_pnl): closed strategy trades per
   exit day. TradingPanel.withStrategyMonth merges it into monthwisedata, so the month card (with bot + My Strategies

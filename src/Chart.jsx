@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createChart, CandlestickSeries, LineSeries, LineStyle } from 'lightweight-charts'
 import { parseContract, normalizeContract } from './contracts'
 import AiChat from './AiChat'
@@ -47,6 +47,16 @@ function FloatPanel({ title, style, children, onClose, storageKey }) {
   })
   const [open, setOpen] = useState(true)
   const dragRef = useRef(null)
+  const boxRef = useRef(null)
+  // The saved drag position is shared by every chart screen; one dragged on a full-width
+  // chart can sit outside a smaller split-layout screen (clipped = invisible). Start at
+  // the default spot then, without overwriting the saved position.
+  useLayoutEffect(() => {
+    const el = boxRef.current, host = el?.offsetParent
+    if (!el || !host) return
+    const r = el.getBoundingClientRect(), h = host.getBoundingClientRect()
+    if (r.right < h.left + 60 || r.left > h.right - 60 || r.top < h.top || r.top > h.bottom - 30) setOffset({ x: 0, y: 0 })
+  }, [])
   const onPointerDown = (e) => {
     if (e.target.closest('button')) return
     e.currentTarget.setPointerCapture(e.pointerId)
@@ -56,7 +66,7 @@ function FloatPanel({ title, style, children, onClose, storageKey }) {
     if (dragRef.current) setOffset({ x: e.clientX - dragRef.current.x, y: e.clientY - dragRef.current.y })
   }
   return (
-    <div style={{ position: 'absolute', zIndex: 15, ...style, transform: `translate(${offset.x}px, ${offset.y}px)` }}>
+    <div ref={boxRef} style={{ position: 'absolute', zIndex: 15, ...style, transform: `translate(${offset.x}px, ${offset.y}px)` }}>
       <div
         onPointerDown={onPointerDown} onPointerMove={onPointerMove} onPointerUp={() => {
           if (dragRef.current && storageKey) try { localStorage.setItem(storageKey, JSON.stringify(offset)) } catch {}
@@ -805,7 +815,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
   }
 
   return (
-    <div style={{ height: '100%', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', background: '#131722', position: 'relative' }}>
+    <div style={{ height: '100%', minWidth: 0, minHeight: 0, display: 'flex', flexDirection: 'column', background: '#131722', position: 'relative', containerType: 'size' }}>
       <div className="chart-toolbar" style={{ display: 'flex', gap: 12, padding: '8px 12px', alignItems: 'center', borderBottom: '1px solid #2a2e39', position: 'relative' }}>
         <div style={{ position: 'relative' }}>
           <input

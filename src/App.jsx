@@ -15,6 +15,7 @@ import Notifications from './Notifications'
 import OrderBook from './OrderBook'
 import FailedOrders from './FailedOrders'
 import BrokerAccount from './BrokerAccount'
+import OrderConfirm from './OrderConfirm'
 
 const LAYOUTS = {
   1: { cols: 1, rows: 1 },
@@ -234,6 +235,7 @@ export default function App() {
 
   return (
     <div style={{ height: '100vh', display: 'flex', flexDirection: 'column', background: '#131722' }}>
+      <OrderConfirm key={actingAs || 'me'} />
       <div className="tab-bar">
         <span className="brand" title="TradeSmart AI"><span className="brand-mark">◆</span><span className="brand-text">TradeSmart</span><b>AI</b></span>
         {(() => {

@@ -105,7 +105,7 @@ export default function AiChat({ symbol, getCandles, takeScreenshot, onAnalysis 
   }
 
   return (
-    <div style={{ width: 320, height: 480, maxWidth: '92vw', maxHeight: '75vh', minWidth: 240, minHeight: 200, resize: 'both', overflow: 'hidden', background: '#1e222d', border: '1px solid #2a2e39', borderTop: 'none', borderRadius: '0 0 6px 6px', display: 'flex', flexDirection: 'column' }}>
+    <div style={{ width: 320, height: 480, maxWidth: 'min(92vw, calc(100cqw - 16px))', maxHeight: 'min(75vh, calc(100cqh - 60px))', minWidth: 240, minHeight: 200, resize: 'both', overflow: 'hidden', background: '#1e222d', border: '1px solid #2a2e39', borderTop: 'none', borderRadius: '0 0 6px 6px', display: 'flex', flexDirection: 'column' }}>
       <div style={{ flex: 1, overflowY: 'auto', padding: 10, display: 'flex', flexDirection: 'column', gap: 8 }}>
         {messages.length > 0 && (
           <button

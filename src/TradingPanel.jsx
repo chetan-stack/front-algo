@@ -2,6 +2,7 @@ import { Fragment, useEffect, useRef, useState } from 'react'
 import { apiFetch } from './api'
 import StrategyTrades from './StrategyTrades'
 import { configPayload } from './tradingConfig'
+import { ConfirmHistory } from './OrderConfirm'
 import { chartTarget } from './chartTarget'
 import { fmtPnl, parseProfit } from './pnl'
 import { useAlerts, latestOrderAlert, OrderAlert, ORDER_ALERT_STYLE, useMarketState, IndexStatus } from './orderAlerts'
@@ -425,6 +426,11 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
             <input type="checkbox" checked={!!config.auto_place_order} onChange={(e) => setConfig({ ...config, auto_place_order: e.target.checked })} />
             Auto place order (real money)
           </label>
+          <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}
+            title="On: every new entry the strategy bot wants to place pops up on screen first - you Place or Reject it (no answer in 60s = skipped). Off: bot places entries automatically. Exits are never asked.">
+            <input type="checkbox" checked={!!config.confirm_orders} onChange={(e) => setConfig({ ...config, confirm_orders: e.target.checked })} />
+            Ask me before each order
+          </label>
           <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
             <input type="checkbox" checked={!!config.withmoney} onChange={(e) => setConfig({ ...config, withmoney: e.target.checked })} />
             With money
@@ -679,6 +685,7 @@ export default function TradingPanel({ onViewOnChart, market = 'india', onOpenSt
             </label>
           )}
         </div>
+        {(config.confirm_orders || data.form_data?.confirm_orders) && <ConfirmHistory market={market} />}
       </div>
 
       {market === 'crypto' && data.hidden_open?.length > 0 && (
