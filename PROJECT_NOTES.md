@@ -187,6 +187,12 @@ is currently placing real-money orders anywhere.
   confirmed real bug — always check nothing's already running before
   starting anything manually.
 
+- **The bots import the venv's smartapi-python 1.3.9, not `SmartApi/smartConnect.py`** (scripts run from
+  inside `SmartApi/`, where `SmartApi` resolves to site-packages). 1.3.9 has no `placeOrderFullResponse`;
+  `live_trade.place()` falls back to `_postRequest("api.order.place")`. Check `hasattr` before using any newer
+  SmartConnect method; fake brokers in tests must not have methods the real library lacks. Also: bot `print()`
+  output is block-buffered, so it often never reaches logs/ - use stderr (traceback.print_exc) for errors.
+
 ## Smoke test
 
 `test_full_project.py` — backend health, every real user's bot ports (read

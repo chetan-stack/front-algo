@@ -241,7 +241,12 @@ def _candle_call(obj, params):
         if wait > 0:
             time.sleep(wait)
         _last_candle_call = time.time()
-    return obj.getCandleData(params)["data"]
+    r = obj.getCandleData(params)
+    # smartapi 1.3.9 returns {'success': False, 'errorCode': 'AG8001', ...} instead of raising, which skipped the
+    # re-login below and left every strategy on "not enough candles yet" after AngelOne's overnight logout.
+    if not isinstance(r, dict) or r.get("success") is False:
+        raise RuntimeError(f"getCandleData failed: {(r or {}).get('message')} {(r or {}).get('errorCode')}")
+    return r["data"]
 
 
 def get_historical_candles(exch_seg, token, interval, from_date, to_date):

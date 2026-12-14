@@ -17,6 +17,7 @@ import requests
 from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from tvDatafeed import TvDatafeed, Interval
 
 import ai_chat as claude_ai  # all AI (chat tab + chart assistant) via Claude Code
@@ -1642,6 +1643,24 @@ def trading_ai_exit_order(payload: dict = Body(...), user=Depends(get_effective_
 def trading_ai_enter_option_order(payload: dict = Body(...), user=Depends(get_effective_user)):
     resp = requests.post(f"{ai_order_api(user)}/api/ai/enter-option-order", json=payload, timeout=30)
     return resp.json()
+
+
+# "Live test" tab: real pending LIMIT order + cancel on the account's own broker
+# session (SmartApi/live_test.py in ai_order_service). Cancel can take ~25s (waits for
+# the exchange, sells back anything that filled), hence the long timeout.
+@app.post("/api/live-test/{action}")
+def live_test(action: str, payload: dict = Body(default={}), user=Depends(get_effective_user)):
+    if action not in ("check", "place", "status", "cancel"):
+        raise HTTPException(404, "unknown action")
+    try:
+        resp = requests.post(f"{ai_order_api(user)}/api/live-test/{action}", json=payload, timeout=60)
+    except requests.RequestException as e:
+        raise HTTPException(502, f"order service not reachable: {e}")
+    try:
+        data = resp.json()
+    except ValueError:
+        raise HTTPException(502, f"order service answered {resp.status_code} without JSON (restart ai_order_service?)")
+    return JSONResponse(data, status_code=resp.status_code)
 
 
 # Same proxy pattern, for the crypto counterpart bot

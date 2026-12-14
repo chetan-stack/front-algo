@@ -522,3 +522,72 @@ def invest_plan(payload: dict = Body(...), user=Depends(auth.get_current_user)):
         raise HTTPException(503, "No market analysis yet — wait for the first scan.")
     left = take_quota(user)
     return StreamingResponse(_invest_stream(user, amount, market, risk, left), media_type="application/x-ndjson")
+
+
+# --- Chart "🔮 Predict" button ----------------------------------------------------
+# One click = one Claude call: candles + screenshot + analyst.py's view of the index ->
+# likely path for the next few bars, levels, one trade idea. Advice only, never orders.
+PREDICT_STEPS = (3, 6, 10, 15)  # bars ahead of the last candle, in the chart's own interval
+PREDICT_SYSTEM = (
+    "You are a professional intraday technical analyst. From the OHLCV candles (and screenshot, if attached) "
+    "plus the market-state notes, predict the most likely price path for the next bars. Derive every price "
+    "from the candle data. Be honest about uncertainty: choppy/mixed market -> low confidence, small moves. "
+    "Respond with ONLY a JSON object, no markdown, in this exact shape: "
+    '{"bias": "bullish|bearish|sideways", "confidence": "low|medium|high", '
+    '"summary": "one or two sentences: what you expect next and why", '
+    '"path": [{"bars_ahead": number, "price": number}], '
+    '"invalidation": number, '
+    '"levels": [{"price": number, "type": "support|resistance", "label": "short label"}], '
+    '"trade": {"direction": "buy_ce|buy_pe|stay_out", "entry": number|null, "target": number|null, '
+    '"stoploss": number|null, "reason": "one sentence"}}'
+)
+
+
+def _state_key(symbol):
+    """'NSE:NIFTY' / 'NFO:NIFTY15DEC2625900CE' -> NIFTY; 'BINANCE:BTCUSDT' -> BTC."""
+    m = re.match(r"[A-Z]+", symbol.split(":")[-1].upper())
+    return re.sub(r"(USDT|USD)$", "", m.group()) if m else ""
+
+
+def _market_notes(market, symbol):
+    path = os.path.join(os.path.dirname(SCAN_FILE), f"{'crypto' if market == 'crypto' else 'india'}_market_state.json")
+    try:
+        with open(path) as f:
+            s = json.load(f)["symbols"].get(_state_key(symbol)) or {}
+    except (OSError, ValueError, KeyError):
+        return ""
+    return f"\n\nMarket-state notes ({s.get('state', '?')}):\n" + "\n".join(f"- {w}" for w in s.get("why", [])) if s else ""
+
+
+def parse_prediction(text):
+    """Claude's reply -> checked prediction dict; raises ValueError if unusable."""
+    p = json.loads(text[text.index("{"):text.rindex("}") + 1])
+    path = sorted(((int(x["bars_ahead"]), _num(x.get("price"))) for x in p.get("path") or []
+                   if _num(x.get("bars_ahead")) and _num(x.get("price"))), key=lambda x: x[0])
+    if not path:
+        raise ValueError("no usable path")
+    return {
+        "bias": p.get("bias") if p.get("bias") in ("bullish", "bearish", "sideways") else "sideways",
+        "confidence": p.get("confidence") if p.get("confidence") in ("low", "medium", "high") else "low",
+        "summary": str(p.get("summary") or ""),
+        "path": [{"bars_ahead": b, "price": v} for b, v in path],
+        "invalidation": _num(p.get("invalidation")),
+        "levels": [l for l in p.get("levels") or [] if _num(l.get("price")) and l.get("type") in ("support", "resistance")],
+        "trade": p.get("trade") if isinstance(p.get("trade"), dict) else None,
+    }
+
+
+@router.post("/api/ai/predict")
+def ai_predict(payload: dict = Body(...), user=Depends(auth.get_current_user)):
+    symbol, context = str(payload.get("symbol") or ""), payload.get("context") or ""
+    if not symbol or not context:
+        raise HTTPException(400, "symbol and candles required")
+    prompt = (f"Predict the next move for {symbol} on the {payload.get('interval', '?')} chart. "
+              f"Give path points at bars_ahead {', '.join(map(str, PREDICT_STEPS))}. "
+              f"Now: {datetime.datetime.now(IST):%A %Y-%m-%d %H:%M} IST.{context}"
+              f"{_market_notes(payload.get('market'), symbol)}")
+    text = ask_claude(user, prompt, PREDICT_SYSTEM, payload.get("image"))
+    try:
+        return {"success": True, **parse_prediction(text)}
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(502, "Claude returned an unusable prediction")

@@ -61,3 +61,18 @@ assert all(ai_chat.take_quota(ADMIN) is None for _ in range(10))
 out, _ = run([], extra=[("error", "boom")])  # stream error refunds
 assert ai_chat.take_quota(USER) == 0 and {"t": "quota", "v": {"left": 4, "limit": 5}} in out
 print("ai_chat OK")
+
+# 🔮 Predict: reply parsing + symbol -> market-state key
+p = ai_chat.parse_prediction('sure: {"bias":"bullish","confidence":"high","summary":"up","path":[{"bars_ahead":6,"price":25950},'
+                             '{"bars_ahead":3,"price":25920},{"bars_ahead":"x","price":1}],"invalidation":25850,'
+                             '"levels":[{"price":25900,"type":"support"},{"price":0,"type":"support"}],"trade":{"direction":"buy_ce"}}')
+assert p["path"] == [{"bars_ahead": 3, "price": 25920}, {"bars_ahead": 6, "price": 25950}], p["path"]
+assert p["bias"] == "bullish" and p["invalidation"] == 25850 and len(p["levels"]) == 1
+assert ai_chat.parse_prediction('{"bias":"up?","path":[{"bars_ahead":3,"price":5}]}')["bias"] == "sideways"
+try:
+    ai_chat.parse_prediction('{"bias":"bullish","path":[]}'); raise AssertionError("empty path accepted")
+except ValueError:
+    pass
+assert ai_chat._state_key("NSE:NIFTY") == "NIFTY" and ai_chat._state_key("NFO:NIFTY15DEC2625900CE") == "NIFTY"
+assert ai_chat._state_key("BINANCE:BTCUSDT") == "BTC"
+print("predict ok")

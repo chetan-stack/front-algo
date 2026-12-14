@@ -16,6 +16,7 @@ import OrderBook from './OrderBook'
 import FailedOrders from './FailedOrders'
 import BrokerAccount from './BrokerAccount'
 import OrderConfirm from './OrderConfirm'
+import LiveTest from './LiveTest'
 
 const LAYOUTS = {
   1: { cols: 1, rows: 1 },
@@ -27,7 +28,7 @@ const LAYOUTS = {
 const TAB_ICONS = {
   charts: '📈', trading: '🤖', 'crypto-charts': '🪙', 'crypto-trading': '⚡', orderbook: '📒', 'failed-orders': '⛔',
   notifications: '🔔', alerts: '🚨', 'market-analysis': '🧭', 'ai-chat': '💬', strategies: '🧩', broker: '🏦', admin: '🛡️', logs: '📜',
-  'all-notifications': '📣', analysis: '🇮🇳', 'crypto-analysis': '📊',
+  'all-notifications': '📣', 'live-test': '🧪', analysis: '🇮🇳', 'crypto-analysis': '📊',
 }
 const TABS = [
   { id: 'charts', label: 'Charts' },
@@ -42,6 +43,7 @@ const TABS = [
   { id: 'ai-chat', label: 'AI Chat' },
   { id: 'strategies', label: 'My Strategies' },
   { id: 'broker', label: 'Broker Account' },
+  { id: 'live-test', label: 'Live Test' },
 ]
 
 export default function App() {
@@ -216,6 +218,7 @@ export default function App() {
     }
     if (v === 'strategies') return <div style={{ flex: 1, minHeight: 0 }}><StrategyBuilder key={actingAs} isAdmin={isAdmin && !actingAs} onViewOnChart={viewOnChart} /></div>
     if (v === 'orderbook') return <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}><OrderBook /></div>
+    if (v === 'live-test') return <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}><LiveTest key={actingAs} /></div>
     if (v === 'broker') return <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}><BrokerAccount /></div>
     if (v === 'failed-orders') return <div style={{ flex: 1, minHeight: 0, overflow: 'auto' }}><FailedOrders /></div>
     if (v === 'trading' || v === 'crypto-trading') return <div style={{ flex: 1, minHeight: 0 }}><TradingPanel key={market} market={market} onViewOnChart={viewOnChart} onOpenStrategies={() => setView('strategies')} /></div>
@@ -268,7 +271,7 @@ export default function App() {
           return <>
             <nav className="tab-group" aria-label="Main">
               {['charts', 'trading', 'crypto-charts', 'crypto-trading', 'market-analysis', 'ai-chat', 'strategies'].map(tabBtn)}
-              {group('orders', '📒', 'Orders', ['orderbook', 'failed-orders', 'notifications', 'alerts'])}
+              {group('orders', '📒', 'Orders', ['orderbook', 'failed-orders', 'notifications', 'alerts', 'live-test'])}
               {group('reports', '📊', 'Reports', ['analysis', 'crypto-analysis'])}
               {group('admin', '🛡️', 'Admin', ['admin', 'logs', 'all-notifications'])}
             </nav>

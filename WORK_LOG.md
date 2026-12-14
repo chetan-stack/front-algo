@@ -6,6 +6,153 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+
+## 2026-12-14 — DONE ~14:10: faster chart Buy CE/PE orders (user done trading for the day, asked to do it now)
+Uncommitted on data_cache. withmoney was OFF, no open positions at restart.
+- live_trade.py: entry_block_reason fetches position + rmsLimit in parallel (ThreadPoolExecutor) and accepts
+  est_cost as a callable (resolved after, so the LTP fetch overlaps the checks); confirm_fill drops the extra
+  sleep(1) per poll (broker_read already spaces fetches BROKER_MIN_GAP apart; sleep(1) kept only after a failed
+  fetch); place_and_confirm adds place_ms / fill_ms to the fill dict.
+- ai_order_service.py: sendAlert -> in-memory queue + one daemon worker thread (order kept; queued alerts lost if
+  killed); new _entry() shared by ai_enter_order / ai_enter_option_order: double-click guard (open ordertoken row
+  for the same contract -> "already open - exit it first"), LTP fetched in a thread in parallel with the checks,
+  per-step `timing` {lookup, price, checks, place, fill, sl, total ms} printed (flush) and returned in the reply.
+- Chart.jsx: Buy buttons show "Sending…", a "⏳ Sending …" toast at click, result toast + "⏱ 3.8s (price · checks ·
+  place · fill · SL)" via timingText().
+- Tests: test_live_trade.py 32/32 (+test_chart_entry_guard_and_timing, +callable est_cost; fill assert ignores
+  *_ms), test_paper_unchanged 3/3, test_live_test 5/5, test_index_points_flow 20/20, vite build OK.
+- Restarted ai_order_service for all 8 users (incl. demo Vaibhav/cosmo, whose order service wasn't running before)
+  with server.py's restart steps (kill port, same cwd/log/PORT). One listener per port, chetan log clean.
+- NOT restarted: storesupportzone / store_exit / webviewdataapi still run the old live_trade.py (they get the
+  faster fill poll + parallel checks on their next restart). No order placed to test (auto-mode refused a paper
+  test order) -> first chart click should show the ⏱ breakdown.
+- Measured after (chetan log "chart order timing"): real order 14:34:51 total 4.7s = lookup 3.9s + price 0.19 +
+  checks 0.21 + place 0.19 + fill 0.18 + SL 0.20 -> broker part ~0.8s, the slow part was the contract lookup.
+- ~14:50 follow-up: ai_order_service keeps only NIFTY/BANKNIFTY/SENSEX OPTIDX rows of storetoken.token_df
+  (168,365 -> 7,017; lookup ~0.2s -> 0.01-0.02s, same contracts; chetan RSS 213 -> 156 MB); chart index Buy CE/PE
+  sends `spot` (chart price) so ai_enter_order skips the backend /api/quote (1.7s on a cache miss); falls back to
+  the quote when spot is missing (TradingPanel/AI callers). Tests 32/3/5/20 pass, vite OK, all 8 order services
+  restarted again (1 listener per port). Expected real order ~1s; not yet measured.
+(Original plan below.)
+## (plan) faster chart Buy CE/PE orders
+User approved this plan at ~10:25 while live (withmoney on); explicitly "do these changes after 3:30 pm".
+Branch `data_cache` (SmartApi repo + tradingview-clone). Restart ai_order_service.py (chetan, port 4104; all users'
+copies get the same code) only after market close. Do NOT edit/restart during market hours.
+
+Why slow (measured 2026-12-14): chart Buy -> server.py `/api/trading/ai-enter-order` (30s timeout) ->
+ai_order_service.py `ai_enter_order` / `ai_enter_option_order` -> `live_entry`. All steps run sequentially and the
+HTTP reply waits for every one. Local steps are fast (spot quote 0.001s, storetoken lookup 0.2s). Time goes to:
+1. `get_ltp` -> obj.ltpData (1 broker call)
+2. `live_trade.entry_block_reason`: broker_read("position") for loss cap + `rmsLimit` funds (2 broker calls)
+3. `live_trade.place` (1 call)
+4. `live_trade.confirm_fill`: polls orderBook, `sleep(1)` per loop + BROKER_MIN_GAP 1.05s -> fill seen 2-4s late
+5. `record_after_insert` -> `place_stoploss` (1 call) + alert
+6. `sendAlert` (Telegram, sync, 0.5s each, timeout 10) called ~3 times per order: place_order "AI order status",
+   SL placed, final "AI order: BUY ..." -> ~1.5s, up to 30s if Telegram is slow
+Plus `live_trade.call` rate-limit retries sleep 1+2+3s; one AngelOne rate limit is shared by all chetan processes
+(5 "exceeding access rate" candle misses on 2026-12-14 morning).
+Evidence: live order 261214000231913 NIFTY15DEC2625900CE x130 filled 10:16:00 (exchtime), Flask reply 10:16:03
+-> 3s spent after the fill on steps 4-6 alone.
+
+Changes to make (agreed: 1, 2, 3, 5, 6 + double-click guard; NOT 4 or 7):
+1. Per-step timing log in live_entry/ai_enter_*: ms for ltp, guard, place, fill, SL, total; print(..., flush=True)
+   (stdout is block-buffered -> logs arrive ~4 min late; also consider `python -u` / PYTHONUNBUFFERED in the
+   admin start flow).
+2. sendAlert non-blocking: post Telegram from a daemon thread (or a single background queue worker so order of
+   alerts is kept). Same for any alert passed into live_trade (record_after_insert alert=sendAlert).
+3. Run independent pre-order calls concurrently (ThreadPoolExecutor): get_ltp + entry_block_reason's position
+   read + rmsLimit. Keep every guard; only parallelise. Careful: est_cost needs ltp -> compute funds check after
+   both return (fetch cash in parallel, compare after). SmartConnect obj shared across threads — check it's safe
+   (requests session) or use separate calls.
+5. confirm_fill: first order-book check after ~0.3s instead of 1s; keep ~1s spacing after (AngelOne ~1 orderBook/s;
+   respect BROKER_MIN_GAP). Update tests that override live_trade.sleep.
+6. Chart progress UI (src/Chart.jsx placeOrder ~line 701): show "Sending…" immediately, then the result toast;
+   optional per-step status if backend returns timings.
++ Double-click guard: chart Buy buttons have no "already open" check -> repeated clicks = repeated REAL positions.
+   Add server-side in ai_enter_order/ai_enter_option_order: refuse if an open ordertoken row (lotsize>0, profit==0)
+   exists for the same symbol (or same underlying) — return error "position already open". tradeBusy in the
+   frontend already blocks concurrent clicks but not sequential ones.
+Not doing: (4) replying before SL is placed — SL stays BEFORE the reply (safety). (7) AngelOne order-update
+WebSocket instead of polling — bigger change, later.
+Expected gain ~3-5s per click normally, much more under Telegram slowness / rate limit.
+Tests to run after: test_live_trade.py, test_paper_unchanged.py, test_live_test.py, `npx vite build`; then a paper
+(withmoney off) chart click to check timing log. Expected gain should show in the new timing lines.
+
+### Same after-close batch (approved ~13:00): chart 🔮 Predict button + strategy status bar
+User: "do that all changes and auto restart after done" -> build after 15:30 together with the speedup above,
+test, then restart the affected processes automatically (proper flows, no duplicates), and report.
+
+Part A — DONE 2026-12-14 ~13:20 (user finished trading for the day, said start now; uncommitted on data_cache):
+  ai_chat.py `/api/ai/predict` + parse_prediction() + _market_notes() (PREDICT_STEPS 3/6/10/15 bars ahead);
+  test_ai_chat.py +predict asserts (pass); AiChat.jsx exports candleContext; Chart.jsx 🔮 Predict button next to AI,
+  'ai-predict' drawing (dashed path series into the future, colour by bias, "Invalid if" line) + its sr/ai-trade
+  lines tagged fromPredict (replaced on the next predict), info box top-left with ✕. vite build OK. Backend
+  restarted (pid in .runpids), live call answered in 9.3s. Fix: blank page on Predict = Drawings list fell through to the "Trend" label (d.p1.price) for ai-predict -> added its label. Info box moved bottom-left, chart scrolls to show the future path. Verified with a headless Playwright click (anaconda python): no page errors, path drawn.
+  Original plan notes kept below.
+Part A — Predict button (advice only, never places orders, runs only on click, no auto loop):
+- Reuse: server.py `/api/ai/analyze` (~line 1802, AI_ANALYZE_SYSTEM_PROMPT ~1786, claude_ai.ask_claude in
+  ai_chat.py:200), Chart.jsx `addAiDrawings` (passed as AiChat onAnalysis, ~line 1181) and drawing types
+  'sr' / 'ai-trade' (createPriceLine, ~line 361+), AiChat.jsx `candleContext()` + `takeScreenshot()`.
+- New route POST `/api/ai/predict` (leave /api/ai/analyze unchanged). Input: last ~100 candles + screenshot +
+  analyst state for the symbol from ~/tradingview-analysis/india_market_state.json (state, why[], strong levels,
+  ATR, suggest) / crypto_market_state.json for crypto. Prompt = analyze schema PLUS
+  "path": [{"minutes_ahead": 5|10|15|30, "price": n}], "confidence": "low|medium|high", "invalidation": n.
+- Chart toolbar button "🔮 Predict" next to Buy CE/PE; "Predicting…" while busy (~5-15s).
+- Draw: predicted path as a dashed line series extending into future timestamps (green bullish / red bearish),
+  arrow marker on last candle, S/R + entry/target/SL via existing drawing types, red "Invalid if" price line,
+  label "🔮 HH:MM · confidence", ✕ clear button. Store as a new drawing type 'ai-predict' (replace older one for
+  same symbol, like ai-trade does). Tests: add to test_ai_chat.py style (fake ask_claude) for the JSON parse.
+
+Part B — strategy status bar under the chart (poll every 5s), one line e.g.
+"🤖 NIFTY waiting: no EMA level touched · Exit bot: 0 open · Mode: PAPER · auto ON · ask-before-order OFF ·
+Market: MIXED, resistance 25,879 (0.1 ATR)".
+- SmartApi/storesupportzone.py: each tick write `strategy_status.json` in the account dir (atomic write):
+  {ts, per index: {state/reason e.g. "no ema levels", "waiting EMA touch", "signal BUY CE", "entry blocked: <why>",
+  "waiting user confirm", "skipped: no candle data (rate limit)"}}. Hook where it already prints "no ema levels",
+  entry_block_reason results, order_confirm.ask outcomes, candle fetch failures.
+- server.py GET `/api/strategy-status` (self-scoped per user, like /api/notifications): merges strategy_status.json
+  + auto_trade.json flags (withmoney, auto_place_order, confirm_orders) + bot alive (pid/port, existing
+  _pid_alive) + open positions (pending_orders) + analyst state for the index. Stale ts (>30s) -> show "strategy
+  not updating".
+- src/StrategyStatusBar.jsx mounted under the chart in Chart.jsx; crypto later/optional (same shape from
+  crypto/stetergy.py if cheap).
+Restarts needed: backend server.py, Vite picks up frontend, storesupportzone.py + store_exit.py via admin API
+(`POST /api/admin/users/{u}/bots/{bot}/restart`), ai_order_service.py + webviewdataapi.py per HOW_TO_RUN.txt.
+Check `pgrep -fl` for duplicates after. Then run test_full_project.py smoke test.
+
+Also seen 2026-12-14 (no change made): chetan India `live_max_daily_loss` = "1" (blocks entries after any ₹1 loss)
+— user was told, not changed.
+
+## 2026-12-10 — My Strategies stuck on "not enough candles yet" (AngelOne overnight logout)
+- Cause: the backend's shared AngelOne session expires overnight (first AG8001 "Invalid Token" at 00:39). smartapi 1.3.9 returns
+  `{'success': False, ...}` instead of raising, so `live_feed.get_historical_candles` never re-logged in and returned '' → 0 candles.
+- Fix: `live_feed._candle_call` raises on a failed response, so the existing retry drops the session and logs in again.
+  Checked with a stale→fresh fake session. Needs a backend (server.py) restart.
+- Not changed: server.py ltpData / getMarginApi on the same session also don't re-login on their own, but the next candle call refreshes the shared session.
+
+## 2026-12-09 — CRITICAL: every live order would have failed (branch `data_cache`, SmartApi uncommitted, restarts pending)
+- First real Live Test click: "AttributeError: 'SmartConnect' object has no attribute 'placeOrderFullResponse'"; nothing
+  reached the broker (order book empty). Bots run from SmartApi/, so `from SmartApi import SmartConnect` loads the venv's
+  smartapi-python 1.3.9 (no placeOrderFullResponse), NOT SmartApi/smartConnect.py. live_trade.place() is used by every
+  live entry / exit / SL / hedge order -> with withmoney on, all would have failed. Fake broker in tests had the method.
+- Fix: live_trade.place() uses placeOrderFullResponse if present, else `_postRequest("api.order.place", params)` (same
+  route, full response incl. rejection message/errorcode; 1.3.9 placeOrder() hides it behind a TypeError). All other
+  broker methods the live code uses exist in 1.3.9 (checked). test_live_test.py +1 (OldSmartApi fake) 5/5; live_trade 31/31,
+  strategy_live, paper 3/3 pass. live_test route now prints tracebacks to stderr (stdout is buffered -> not in logs).
+- Activate: restart ai_order_service.py, webviewdataapi.py, storesupportzone.py, store_exit.py (admin API for the last two).
+
+## 2026-12-09 — "Live Test" tab: real broker connectivity test (branch `data_cache`, both repos, uncommitted, restarts pending)
+- Orders menu → Live Test (src/LiveTest.jsx). 1) Check connection: profile, funds, public IP, ms timings.
+  2) Place test order: ONE real LIMIT BUY, 1 lot, far-OTM option (NIFTY 1000 / BANKNIFTY 2500 / SENSEX 3000 pts,
+  editable) at half its LTP -> rests as pending. Refuses LTP < ₹1. 3) Cancel / exit: cancels; if it filled, sells
+  back at market (place_and_confirm). Status polled every 3s until final.
+- SmartApi/live_test.py registered in ai_order_service (POST /api/live-test/<check|place|status|cancel>); ignores
+  withmoney, refuses demo accounts, writes nothing to ordertoken/live_orders/storeorder. server.py proxies
+  POST /api/live-test/{action} (60s timeout). Tests: SmartApi/test_live_test.py 4/4 (fake broker), vite build OK.
+- Activate: restart backend + the account's ai_order_service.py. Not yet run against the real broker.
+- 2026-12-09 pre-live check (read-only): all services up, preflight READY (cash 30000, IP 45.118.166.3), but chetan
+  India withmoney/auto_place_order off, live_max_daily_loss = "1" (blocks after any ₹1 loss), lotsize 5 (325 NIFTY qty).
+
 ## 2026-12-08 — Chart Buy CE/PE "did nothing" (branch `data_cache`, SmartApi uncommitted, restarts pending)
 - Not a placement failure: chetan's 3 clicks (10:27:09, 10:27:31, 10:29:05) all placed PAPER orders (withmoney off):
   ordertoken ids 4402-4404, NIFTY08DEC2626100CE x325 each @ 91.25 / 84.7 / 84.45, still open, expiry 08-Dec.

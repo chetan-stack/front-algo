@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createChart, CandlestickSeries, LineSeries, LineStyle } from 'lightweight-charts'
 import { parseContract, normalizeContract } from './contracts'
-import AiChat from './AiChat'
+import AiChat, { candleContext } from './AiChat'
 import { useAlerts, latestOrderAlert, OrderAlert, ORDER_ALERT_STYLE } from './orderAlerts'
 import { API, apiFetch } from './api'
 import { CRYPTO_CONTRACT_VALUE, fmtPnl } from './pnl'
@@ -15,6 +15,15 @@ const EMA_COLORS = ['#2962ff', '#ff6d00', '#00c853', '#e91e63', '#9c27b0', '#00b
 // Same underlyings the ai_order_service.py backend supports (its `fochange` map) —
 // placing/exiting an order for anything else will just 400 server-side.
 const TRADEABLE_UNDERLYINGS = ['NIFTY', 'BANKNIFTY', 'SENSEX']
+
+// "⏱ 3.8s (price 0.4 · checks 1.1 · place 0.3 · fill 1.6 · SL 0.4)" from ai_order_service's timing
+function timingText(t) {
+  if (!t?.total_ms) return ''
+  const s = (ms) => (ms / 1000).toFixed(1)
+  const parts = [['price', t.price_ms], ['checks', t.checks_ms], ['place', t.place_ms], ['fill', t.fill_ms], ['SL', t.sl_ms]]
+    .filter(([, v]) => v != null).map(([k, v]) => `${k} ${s(v)}`)
+  return ` · ⏱ ${s(t.total_ms)}s${parts.length ? ` (${parts.join(' · ')})` : ''}`
+}
 
 function computeEMA(candles, period) {
   const k = 2 / (period + 1)
@@ -136,6 +145,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
   const priceLinesRef = useRef([])
   const candlesRef = useRef([])
   const [aiOpen, setAiOpen] = useState(false)
+  const [predictBusy, setPredictBusy] = useState(false)
   const [alerts, setAlerts] = useState(() => {
     try { return JSON.parse(localStorage.getItem('chartAlerts') || '[]') } catch { return [] }
   })
@@ -374,6 +384,17 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
           lines.forEach((l) => drawLinesRef.current.push(series.createPriceLine({
             price: l.price, color: l.color, lineWidth: 1, lineStyle: l.style, axisLabelVisible: true, title: l.title,
           })))
+        } else if (d.type === 'ai-predict') {
+          const color = d.bias === 'bullish' ? '#26a69a' : d.bias === 'bearish' ? '#ef5350' : '#f0b90b'
+          const line = chart.addSeries(LineSeries, {
+            color, lineWidth: 2, lineStyle: LineStyle.Dashed, priceLineVisible: false, crosshairMarkerVisible: false,
+            title: `🔮 ${d.confidence}`,
+          })
+          line.setData(d.path)
+          trendSeriesRef.current[d.id] = line
+          if (d.invalidation != null) drawLinesRef.current.push(series.createPriceLine({
+            price: d.invalidation, color: '#ef5350', lineWidth: 1, lineStyle: LineStyle.SparseDotted, axisLabelVisible: true, title: 'Invalid if',
+          }))
         } else if (d.type === 'fib') {
           FIB_LEVELS.forEach((lvl) => {
             const price = d.high - (d.high - d.low) * lvl
@@ -706,14 +727,15 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
       const endpoint = isOption ? '/api/trading/ai-enter-option-order' : '/api/trading/ai-enter-order'
       const body = isOption
         ? { underlying: chartContract.underlying, strike: chartContract.strike, right: chartContract.right === 'C' ? 'CE' : 'PE' }
-        : { underlying: rawSymbol, direction }
+        : { underlying: rawSymbol, direction, spot: price }  // chart's live index price: skips a backend quote
+      pushToast(`⏳ Sending ${isOption ? `${chartContract.underlying} ${chartContract.strike} ${chartContract.right === 'C' ? 'CE' : 'PE'}` : direction.replace('_', ' ').toUpperCase()} order…`)
       const res = await apiFetch(`${endpoint}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       })
       const d = await res.json()
-      pushToast(d.status === 'success'
+      pushToast((d.status === 'success'
         ? `${d.orderId === 1 ? '📝 paper' : '💰 live'} order placed: ${d.symbol} x${d.lotsize} @ ${d.ltp}`
-        : `Order failed: ${d.message}`)
+        : `Order failed: ${d.message}`) + timingText(d.timing))
       if (d.status === 'success') loadPendingOrders()
     } catch {
       pushToast('Order failed: could not reach order server')
@@ -806,6 +828,44 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
       ? [{ id: Date.now() + levelDrawings.length, symbol: sym, type: 'ai-trade', entry: t.entry, target: t.target, stoploss: t.stoploss, direction: t.direction }]
       : []
     setDrawings((d) => [...d, ...levelDrawings, ...tradeDrawing])
+  }
+
+  // 🔮 Predict: one Claude call (backend /api/ai/predict), drawn as a dashed path into the
+  // future + its levels / trade lines. Replaces this symbol's previous prediction. Advice only.
+  async function predict() {
+    const candles = candlesRef.current
+    if (predictBusy || !candles.length) return
+    setPredictBusy(true)
+    const sym = symbolRef.current
+    try {
+      const res = await apiFetch('/api/ai/predict', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          symbol: sym, interval, market, context: candleContext(sym, candles.slice(-100)),
+          image: chartRef.current.takeScreenshot().toDataURL('image/png'),
+        }),
+      })
+      const p = await res.json()
+      if (!p.success) throw new Error(p.detail || 'prediction failed')
+      const last = candles[candles.length - 1]
+      const step = INTERVAL_SECONDS[interval] || 60
+      const id = Date.now()
+      const t = p.trade
+      setDrawings((d) => [...d.filter((x) => !(x.symbol === sym && x.fromPredict)),
+        { id, symbol: sym, fromPredict: true, type: 'ai-predict', bias: p.bias, confidence: p.confidence, summary: p.summary,
+          invalidation: p.invalidation, at: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          path: [{ time: last.time, value: last.close }, ...p.path.map((x) => ({ time: last.time + x.bars_ahead * step, value: x.price }))] },
+        ...(p.levels || []).map((l, i) => ({ id: id + 1 + i, symbol: sym, fromPredict: true, type: 'sr', price: l.price,
+          color: l.type === 'support' ? '#26a69a' : '#ef5350', label: `🔮 ${l.label || l.type}` })),
+        ...(t && t.direction !== 'stay_out' && (t.entry != null || t.target != null || t.stoploss != null)
+          ? [{ id: id + 99, symbol: sym, fromPredict: true, type: 'ai-trade', entry: t.entry, target: t.target, stoploss: t.stoploss }] : []),
+      ])
+      // show the predicted bars: leave room right of the last candle
+      chartRef.current?.timeScale().scrollToPosition(Math.max(...p.path.map((x) => x.bars_ahead)) + 3, false)
+    } catch (e) {
+      pushToast(`Predict failed: ${e.message}`)
+    }
+    setPredictBusy(false)
   }
 
   function pickLeg(exchange, sym) {
@@ -981,6 +1041,14 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
         >
           AI
         </button>
+        <button
+          onClick={predict}
+          disabled={predictBusy}
+          title="Ask Claude for the likely next move (advice only, places no order)"
+          style={{ background: 'transparent', color: '#d1d4dc', border: '1px solid #2a2e39', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontSize: 13 }}
+        >
+          {predictBusy ? 'Predicting…' : '🔮 Predict'}
+        </button>
         {market !== 'crypto' && (isOptionTradeable || isIndexTradeable) && (
           <div style={{ display: 'flex', gap: 6 }} title='Places a real order through the bot (or a paper fill if "With money" is off)'>
             {isOptionTradeable && (
@@ -989,7 +1057,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
                 disabled={tradeBusy}
                 style={{ background: '#26a69a', color: '#fff', border: '1px solid #26a69a', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
               >
-                {tradeBusy ? '…' : `Buy ${chartContract.right === 'C' ? 'CE' : 'PE'}`}
+                {tradeBusy ? 'Sending…' : `Buy ${chartContract.right === 'C' ? 'CE' : 'PE'}`}
               </button>
             )}
             {isIndexTradeable && (
@@ -999,14 +1067,14 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
                   disabled={tradeBusy}
                   style={{ background: '#26a69a', color: '#fff', border: '1px solid #26a69a', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
                 >
-                  {tradeBusy ? '…' : 'Buy CE'}
+                  {tradeBusy ? 'Sending…' : 'Buy CE'}
                 </button>
                 <button
                   onClick={() => placeOrder('buy_pe')}
                   disabled={tradeBusy}
                   style={{ background: '#26a69a', color: '#fff', border: '1px solid #26a69a', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
                 >
-                  {tradeBusy ? '…' : 'Buy PE'}
+                  {tradeBusy ? 'Sending…' : 'Buy PE'}
                 </button>
               </>
             )}
@@ -1061,6 +1129,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
                     {d.type === 'sr' ? `${d.label || 'S/R'} ${d.price.toFixed(2)}`
                       : d.type === 'ai-trade' ? `AI trade: ${d.direction}`
                       : d.type === 'fib' ? `Fib ${d.low.toFixed(2)}–${d.high.toFixed(2)}`
+                      : d.type === 'ai-predict' ? `🔮 ${d.bias} (${d.confidence}) ${d.at}`
                       : `Trend ${d.p1.price.toFixed(2)}→${d.p2.price.toFixed(2)}`}
                   </span>
                   <span
@@ -1171,6 +1240,20 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
         </div>
         </FloatPanel>
       )}
+
+      {(() => {
+        const pr = drawings.find((d) => d.symbol === symbol && d.type === 'ai-predict')
+        return pr && (
+          <div style={{ position: 'absolute', left: 8, bottom: 40, zIndex: 15, maxWidth: 'min(360px, 70%)', background: 'rgba(30,34,45,0.92)', border: '1px solid #2a2e39', borderRadius: 4, padding: '6px 28px 6px 8px', fontSize: 12, color: '#d1d4dc' }}>
+            <b style={{ color: pr.bias === 'bullish' ? '#26a69a' : pr.bias === 'bearish' ? '#ef5350' : '#f0b90b' }}>
+              🔮 {pr.bias.toUpperCase()}</b> · {pr.confidence} confidence · {pr.at}
+            {pr.invalidation != null && <> · invalid if {pr.invalidation}</>}
+            <div style={{ marginTop: 3 }}>{pr.summary}</div>
+            <button onClick={() => setDrawings((d) => d.filter((x) => !(x.symbol === symbol && x.fromPredict)))} title="Clear prediction"
+              style={{ position: 'absolute', top: 4, right: 4, background: 'transparent', color: '#787b86', border: 'none', cursor: 'pointer', fontSize: 14 }}>✕</button>
+          </div>
+        )
+      })()}
 
       {aiOpen && (
         <FloatPanel title="AI Assistant" style={{ top: 44, right: 8, zIndex: 25 }} onClose={() => setAiOpen(false)} storageKey="aiChatPos">

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import AiOrderControls from './AiOrderControls'
 import { apiFetch } from './api'
 
-function candleContext(symbol, candles) {
+export function candleContext(symbol, candles) {
   return candles.length
     ? `\n\nSymbol: ${symbol}\nLast ${candles.length} candles (time,open,high,low,close):\n` +
       candles.map((c) => `${c.time},${c.open},${c.high},${c.low},${c.close}`).join(';')
