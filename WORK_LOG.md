@@ -6,6 +6,58 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+## 2026-12-21 ~12:20 — chart Pending order box shows each leg of a hedged sell
+Uncommitted on data_cache. store_exit.storeorderbook(..., legs=None) + sell_legs(): hold/paper-exit/live-exit
+save [{side, symbol, qty, entry, ltp, pnl}] for short + hedge in storeorder (auto_trade.json) -> passes through
+/api/pending_orders. Chart.jsx renders them under the combined P&L (India 'sell' only). test_hedge_pnl.py extended.
+store_exit restarted ~12:19 (pidfile 44426). API check: NIFTY 250.25 + 3.25 = 253.5, SENSEX 487 - 184 = 303.
+Not browser-screenshotted (needs login).
+
+## 2026-12-21 ~12:15 — open/exited hedged sells show COMBINED short + hedge P&L (user request)
+Uncommitted on data_cache.
+- SmartApi/store_exit.py: storeorderbook 'hold' + paper 'exit' + close_live_short 'exit' now publish
+  profit_or_loss + headgeprofit (live: + hedge_pnl, 0 while the hedge sale is still retrying); exit alerts add
+  "hedge X: h | net (short + hedge): n". Per-leg DB rows unchanged (short note = short leg, hedge note = hedge
+  leg) so dashboard totals don't double count. Target/SL decisions still use the short leg only (strategy unchanged).
+- src/Chart.jsx: India trend 'sell' (always hedged) -> Pending order box shows the bot's figure
+  (matchedOrder.profit) labelled "(short + hedge)" instead of chart-price x short qty. Vite build OK.
+- store_exit restarted ~12:14 (same admin-restart steps, pidfile 43718). Verified against /api/ltp:
+  SENSEX short +262 / hedge -109 -> shown 160 (prices a few seconds apart).
+
+## 2026-12-21 ~12:08 — FIXED chart "Pending order" live P&L sign for India shorts
+Uncommitted on data_cache, src/Chart.jsx livePnlPoints: india branch * Math.abs(lotsize) (short rows store
+lotsize -20; the sell branch already flips the sign -> loss showed as profit). Vite HMR picked it up, build OK.
+Check: SELL SENSEX26D2483200CE 507.25, ~510 -> -55 (matches store_exit). Crypto branch (signed qty) unchanged.
+## 2026-12-21 ~12:09 — FIXED hedged-sell P&L in store_exit (user: "yes fix this")
+Uncommitted on data_cache, SmartApi/store_exit.py: hedge P&L uses float prices (int() dropped paise: 6.85->6),
+and the hedge row is closed with hedge_note() -> exit_note "...| Profit/Loss: x" (paper exitstetergysell AND
+close_live_short) instead of a bare number that every Profit/Loss parser skipped. Old rows unchanged.
+Check: SmartApi/test_hedge_pnl.py (2026-07-09 pair: hedge -383.50 not -390, net 6103.50 not 6487).
+Not covered: live_trade.retry_open_hedges path still closes with "Live hedge sold @ x" (no P&L).
+Restarted chetan store_exit at 12:09 (no admin password -> same steps as the admin restart API: SIGTERM the
+pidfile PID, start from SmartApi/ cwd with the venv python, pidfile rewritten; log appended, not truncated).
+One copy, live lock re-taken; open paper short 4452 SENSEX26D2483200CE still managed.
+
+## 2026-12-21 ~12:01 — FIXED dashboard 500 on days with a hedged sell (user approved "ok stat")
+Uncommitted on data_cache, SmartApi/webviewdataapi.py build_formatted_data: profit_str = str(...).
+Cause: a hedge row keeps its short leg's token as a REAL in `profit` (by design, storesupportzone ~755)
+-> re.search(float) TypeError, not caught -> /api/dashboard 500 "expected string or bytes-like object".
+Restarted chetan webviewdataapi only (port 4100, same cwd/PORT, log appended), 1 listener; dashboard 200.
+Not done (user's choice / pending): Live Test AMO cancel (skipped by user), candle 502s ~25% today.
+
+## 2026-12-17 ~10:47 — FIXED live feed going stale (user: "fix now", during market hours; no open positions)
+Uncommitted on data_cache, tradingview-clone/live_feed.py only.
+- Cause: smartapi-python 1.5.5 SmartWebSocketV2._on_error reconnects via close_connection() (clears
+  RESUBSCRIBE_FLAG) + connect() -> the new socket has NO subscriptions; our code never noticed (no on_close),
+  and price() trusted any message on the connection (_last_msg), so tokens subscribed before the blip
+  froze (NIFTY stuck at 25504.20 from 09:48:32; RELIANCE/HDFCBANK subscribed later ticked 24/12s).
+  Library log: logs/<date>/app.log "Attempting to resubscribe/reconnect" (12-16: 10:15, 10:48, 11:22...).
+- Fix: on_open re-sends every wanted token on a reopen (_subscribe_all); price() trusts a token only if
+  ITS own tick is < TICK_MAX_AGE (10s) old (_tick_at), else REST. ALIVE_SECS removed.
+  Check: `.venv/bin/python live_feed.py` (demo_stale_feed). Reconnect path itself not reproduced live.
+- Backend restarted 10:47 (kill -> ignored SIGTERM -> kill -9, then start.sh's command, log appended), one
+  listener on 4001, .runpids updated. After: NIFTY chart 108 ticks/12s, SENSEX 12; bots untouched.
+
 
 ## 2026-12-14 — DONE ~14:10: faster chart Buy CE/PE orders (user done trading for the day, asked to do it now)
 Uncommitted on data_cache. withmoney was OFF, no open positions at restart.
@@ -79,6 +131,21 @@ Tests to run after: test_live_trade.py, test_paper_unchanged.py, test_live_test.
 (withmoney off) chart click to check timing log. Expected gain should show in the new timing lines.
 
 ### Same after-close batch (approved ~13:00): chart 🔮 Predict button + strategy status bar
+Part B — DONE 2026-12-14 15:45 (uncommitted on data_cache):
+  SmartApi/storesupportzone.py set_status() -> strategy_status.json (account dir, atomic), hooked at: auto-place off /
+  daily SL limit / index off / reading candles / candle error / entry cutoff / signal + trend filter (checkema_levels)
+  / cooldown / no premium history / AI WAIT / not trending, position open, too recent (ce_format+pe_format) / live
+  entry blocked / waiting for OK / not confirmed / order placed / order failed (placeemabuyorder).
+  server.py GET /api/strategy-status (self-scoped via get_effective_user; status + age, mode flags, enabled indexes,
+  _pid_alive for storesupportzone/store_exit, open ordertoken rows `lotsize>0 AND profit IN (0,'0')` — exited rows
+  keep a TEXT note in profit, CAST(text)=0 would match — and analyst "Strong ..." notes). src/StrategyStatusBar.jsx
+  under the India chart (polls 5s; red "strategy not updating" if age >150s or bot not running).
+  Tests: new SmartApi/test_strategy_status.py, live_trade 32, paper 3, live_test 5, index_points 20, ai_chat, vite OK.
+  Headless screenshot: bar renders. Backend restarted (single copy). test_full_project: 38 pass, 22 fail = only the
+  stopped strategy/exit bots (India + crypto), 6 skip.
+  NOT restarted: storesupportzone/store_exit — they were already stopped (~13:05, after the user finished trading),
+  so they were not started after hours; they pick up set_status + the new live_trade.py on their next start.
+  Gotcha found: backend server.py does NOT exit on SIGTERM (stays alive, unbound) -> a leftover copy; needed kill -9.
 User: "do that all changes and auto restart after done" -> build after 15:30 together with the speedup above,
 test, then restart the affected processes automatically (proper flows, no duplicates), and report.
 

@@ -4,6 +4,7 @@ import os
 import re
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -549,6 +550,41 @@ def admin_alerts(limit: int = 300, admin=Depends(auth.require_admin)):
 # Current per-index state (SIDEWAYS / TRENDING_UP / ... + outlook) from analyst.py's latest
 # cycle, for the index checkboxes in the Trading panel. Market data, not account data,
 # so any logged-in user may read it (the full report stays admin-only).
+# Chart status bar: what this user's India auto-strategy is doing right now (storesupportzone.py
+# writes strategy_status.json each tick), its mode flags, whether the bots run, open positions,
+# and analyst.py's view of each index. Read-only.
+@app.get("/api/strategy-status")
+def strategy_status(user=Depends(get_effective_user)):
+    acct = _managed_account_dir(SMARTAPI_DIR, user["username"])
+
+    def read(path):
+        try:
+            return json.loads(path.read_text())
+        except (OSError, ValueError):
+            return {}
+    st, cfg = read(acct / "strategy_status.json"), read(acct / "auto_trade.json")
+    try:
+        with sqlite3.connect(f"file:{acct / 'database.db'}?mode=ro", uri=True) as c:
+            open_rows = [r[0] for r in c.execute(
+                "SELECT symbol FROM ordertoken WHERE CAST(lotsize AS REAL) > 0 AND profit IN (0, '0')")]
+    except sqlite3.Error:
+        open_rows = []
+    market = read(ANALYSIS_DIR / "india_market_state.json").get("symbols", {})
+    try:
+        age = (datetime.now() - datetime.strptime(st["ts"], "%Y-%m-%d %H:%M:%S")).total_seconds()
+    except (KeyError, ValueError):
+        age = None
+    return {
+        "ts": st.get("ts"), "age_s": age, "indexes": st.get("indexes", {}),
+        "mode": {k: bool(cfg.get(k)) for k in ("withmoney", "auto_place_order", "confirm_orders")},
+        "enabled": [k for k in ("NIFTY", "BANKNIFTY", "SENSEX") if cfg.get(k)],
+        "bots": {b: _pid_alive(acct, b + ".py") for b in ("storesupportzone", "store_exit")},
+        "open": open_rows,
+        "market": {k: {"state": v.get("state"), "notes": [w for w in v.get("why", []) if w.startswith("Strong")][:2]}
+                   for k, v in market.items()},
+    }
+
+
 @app.get("/api/market-state")
 def market_state(market: str = "india", user=Depends(auth.get_current_user)):
     if market not in ("india", "crypto"):

@@ -187,9 +187,10 @@ _connect_lock = threading.Lock()
 # tick; a token nobody asked about for LEASE_SECS is unsubscribed, and the
 # connection closes once nothing (no chart, no lease) needs it.
 LEASE_SECS = 60
-ALIVE_SECS = 5  # no message at all on the connection for this long = treat it as dead
+TICK_MAX_AGE = 10  # a token's own newest tick older than this = don't trust its price
 _last_tick = {}  # token -> price (rupees), cleared whenever the connection drops
 _last_msg = 0.0  # time.time() of the newest message on the current connection
+_tick_at = {}  # token -> time.time() of its newest tick; price() trusts a token only while this is fresh
 _leases = {}  # token -> last time price() asked for it
 _sweeper = None
 
@@ -286,6 +287,7 @@ def _on_data(wsapp, message, sws=None):
     _last_msg = time.time()
     if token and message.get("last_traded_price") is not None:
         _last_tick[token] = message["last_traded_price"] / 100
+        _tick_at[token] = _last_msg
     entry = _subs.get(token)
     if not entry:
         return
@@ -324,20 +326,37 @@ def _ensure_connected(loop=None):  # loop kept for old callers; each queue now c
         sws.on_error = lambda *args: (print("live feed error", *args[1:]), _on_disconnect(sws))
         sws.on_close = lambda *args: _on_disconnect(sws)
         opened = threading.Event()
-        sws.on_open = lambda wsapp: opened.set()
+
+        def on_open(wsapp):
+            # The library's own reconnect (its _on_error) calls close_connection(), which
+            # clears RESUBSCRIBE_FLAG, so the new socket opens with NO subscriptions and
+            # every token subscribed before it froze (2026-12-17 09:48: NIFTY stuck, newer
+            # tokens fine). It lands here; re-send everything still wanted.
+            if opened.is_set():
+                print("live feed reopened, re-subscribing")
+                _subscribe_all(sws)
+            opened.set()
+        sws.on_open = on_open
         threading.Thread(target=sws.connect, daemon=True).start()
         opened.wait(timeout=10)
         _sws = sws
         # Re-subscribe tokens that browser charts are still waiting on from before a
         # reconnect — their queues stay registered in _subs across the drop.
-        by_type = {}
-        for token, entry in list(_subs.items()):
-            if _wanted(token, entry):
-                entry["on"] = sws
-                by_type.setdefault(entry["exchange_type"], []).append(token)
-        if by_type:
+        _subscribe_all(sws)
+
+
+def _subscribe_all(sws):
+    by_type = {}
+    for token, entry in list(_subs.items()):
+        if _wanted(token, entry):
+            entry["on"] = sws
+            by_type.setdefault(entry["exchange_type"], []).append(token)
+    if by_type:
+        try:
             sws.subscribe("live1", SmartWebSocketV2.LTP_MODE,
                           [{"exchangeType": t, "tokens": toks} for t, toks in by_type.items()])
+        except Exception as e:
+            print("live feed re-subscribe failed:", e)
 
 
 async def subscribe(exchange_type, token):
@@ -447,14 +466,40 @@ def price(exch_seg, token):
             _sws = None  # died without telling us; reconnect re-subscribes every leased token
             _connect_in_background()
         return None
-    # ponytail: "alive" = any tick on the connection in ALIVE_SECS (NIFTY options trade every second);
-    # a quiet market or a connection holding only illiquid tokens just falls back to REST.
-    if time.time() - _last_msg > ALIVE_SECS:
+    # Fresh = THIS token ticked in TICK_MAX_AGE. The old check (any message on the connection)
+    # served a frozen NIFTY price for hours once newer tokens kept the connection busy.
+    # ponytail: a quiet/illiquid contract falls back to REST (cached 2s in server.py).
+    if time.time() - _tick_at.get(token, 0) > TICK_MAX_AGE:
         return None
     return _last_tick.get(token)
 
 
+def demo_stale_feed():
+    """2026-12-17: library reconnect dropped every subscription; NIFTY froze while newer tokens ticked."""
+    global _sws
+    sent = []
+
+    class FakeSws:
+        def subscribe(self, cid, mode, lst):
+            sent.append(lst)
+    fake = FakeSws()
+    _sws = fake
+    _subs["99926000"] = {"exchange_type": 1, "queues": {}, "on": fake}
+    _leases["99926000"] = time.time()
+    _on_data(None, {"token": "99926000", "last_traded_price": 2550420}, fake)
+    assert price("NSE", "99926000") == 25504.2           # fresh tick -> trusted
+    _tick_at["99926000"] -= TICK_MAX_AGE + 1
+    _on_data(None, {"token": "2885", "last_traded_price": 100000}, fake)  # other token keeps connection busy
+    assert price("NSE", "99926000") is None               # own tick stale -> REST, not the frozen price
+    _subscribe_all(fake)                                   # what on_open now does after a reconnect
+    assert sent and "99926000" in sent[-1][0]["tokens"]
+    _sws = None
+    _subs.clear(); _leases.clear(); _last_tick.clear(); _tick_at.clear()
+    print("stale-feed check passed")
+
+
 def demo():
+    demo_stale_feed()
     assert resolve("NSE:RELIANCE") == (1, "2885")
     assert resolve("NSE:NIFTY") == (1, "99926000")
     assert resolve("NSE:NOSUCHSYMBOL") is None

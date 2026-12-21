@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createChart, CandlestickSeries, LineSeries, LineStyle } from 'lightweight-charts'
 import { parseContract, normalizeContract } from './contracts'
 import AiChat, { candleContext } from './AiChat'
+import StrategyStatusBar from './StrategyStatusBar'
 import { useAlerts, latestOrderAlert, OrderAlert, ORDER_ALERT_STYLE } from './orderAlerts'
 import { API, apiFetch } from './api'
 import { CRYPTO_CONTRACT_VALUE, fmtPnl } from './pnl'
@@ -621,11 +622,16 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
   // exit ((ltp - entry) * lotsize) from `price`, which already tracks the
   // live tick feed above; once exited, the backend's final rupee figure is
   // the authoritative number and there's no more live price to derive from.
-  const livePnlPoints = matchedOrder && !isExited(matchedOrder) && matchedOrder.entryPrice != null && price != null && matchedOrder.lotsize
+  // India sells are always hedged: the chart only has the short's price, so show the exit
+  // bot's own figure instead (short + hedge, refreshed every bot tick via pending orders).
+  const hedgedSell = market !== 'crypto' && matchedOrder?.trend === 'sell'
+  const livePnlPoints = matchedOrder && !hedgedSell && !isExited(matchedOrder) && matchedOrder.entryPrice != null && price != null && matchedOrder.lotsize
     ? (market === 'crypto'
         // crypto: signed qty (short < 0) x contract value -> USD for futures, like the bot's P&L
         ? (price - matchedOrder.entryPrice) * matchedOrder.lotsize * (CRYPTO_CONTRACT_VALUE[matchedOrder.symbol] ?? 1)
-        : (matchedOrder.trend === 'buy' ? price - matchedOrder.entryPrice : matchedOrder.entryPrice - price) * matchedOrder.lotsize)
+        // india: a short's lotsize is stored negative (-20); the sell branch already flips the sign,
+        // so use the size only — the signed qty flipped it back and showed a loss as profit
+        : (matchedOrder.trend === 'buy' ? price - matchedOrder.entryPrice : matchedOrder.entryPrice - price) * Math.abs(matchedOrder.lotsize))
     : null
 
   useEffect(() => {
@@ -1106,6 +1112,9 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
         })()}
       </div>
       <div ref={containerRef} style={{ flex: 1, minWidth: 0, minHeight: 0 }} />
+      {market !== 'crypto' && (
+        <StrategyStatusBar index={TRADEABLE_UNDERLYINGS.includes(rawSymbol) ? rawSymbol : chartContract?.underlying ?? null} />
+      )}
 
       {tool && (
         <div style={{ position: 'absolute', top: 44, left: '50%', transform: 'translateX(-50%)', zIndex: 15, background: '#f0b90b', color: '#131722', padding: '4px 10px', borderRadius: 6, fontSize: 12, fontWeight: 600 }}>
@@ -1200,11 +1209,28 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
             <span style={{ color: matchedOrder.trend === 'buy' ? '#26a69a' : '#ef5350' }}>{matchedOrder.trend}</span>
           </div>
           <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
-            <span style={{ color: '#787b86' }}>P&amp;L {livePnlPoints != null ? '(live)' : ''}</span>
+            <span style={{ color: '#787b86' }}>P&amp;L {hedgedSell ? '(short + hedge)' : livePnlPoints != null ? '(live)' : ''}</span>
             <b style={{ color: profitColor(livePnlPoints ?? matchedOrder.profit) }}>
               {fmtPnl(livePnlPoints ?? matchedOrder.profit, market, matchedOrder.symbol)}
             </b>
           </div>
+          {hedgedSell && matchedOrder.legs?.length > 0 && (
+            // each leg of the hedged sell (from the exit bot, every tick): what makes up the combined P&L above
+            <div style={{ marginBottom: 8, borderTop: '1px solid #2a2e39', paddingTop: 6 }}>
+              {matchedOrder.legs.map((l) => (
+                <div key={l.symbol} style={{ marginBottom: 4 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between' }}>
+                    <span style={{ color: l.side === 'SELL' ? '#ef5350' : '#26a69a', fontSize: 11 }}>{l.side} ×{Math.abs(l.qty)}</span>
+                    <b style={{ color: profitColor(l.pnl) }}>{l.pnl == null ? 'selling…' : fmtPnl(l.pnl, market, l.symbol)}</b>
+                  </div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', color: '#787b86', fontSize: 11 }}>
+                    <span>{l.symbol}</span>
+                    <span>{l.entry} → {l.ltp ?? '—'}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
           {matchedAlert && <div style={{ marginBottom: 8 }}><OrderAlert alert={matchedAlert} /></div>}
           {matchedOrder.entryPrice == null ? (
             <div style={{ color: '#787b86' }}>No entry price found for this order.</div>

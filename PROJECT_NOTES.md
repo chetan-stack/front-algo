@@ -91,6 +91,9 @@ is currently placing real-money orders anywhere.
 
 ## Known issues / gotchas
 
+- **Backend `server.py` ignores SIGTERM** (2026-12-14): `kill <pid>` leaves it alive (no longer listening on 4001),
+  so a restart leaves a leftover copy. After `kill`, check `pgrep -fl "Python server.py"` and `kill -9` the old pid.
+
 - **This Mac runs low on free memory frequently** (has dropped as low as
   15MB free mid-session, several times) — causes silent process kills with
   no crash trace, indistinguishable from a hang unless you check `vm_stat`.
