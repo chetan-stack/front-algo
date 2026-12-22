@@ -6,6 +6,47 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+## 2026-12-22 — My Strategies: one-line description on each card
+src/StrategyBuilder.jsx: specSummary(spec) built from the saved spec with the existing rules()/risk() helpers
+(entries per side, SL, target, trailing, opposite exit, max trades/day), shown under each card's name. SpecView's
+side text moved to specSide() (renamed: StrategyTrades already exports sideText). Works for every saved strategy,
+no AI call, nothing stored. Check: scratch node test passed; vite build OK. Not committed.
+
+## 2026-12-22 — AI chat: 🧩 Create strategy from prediction
+src/AiChat.jsx: new button + createStrategy(): strategyRequest() (instructions + predictionContext + last 15 candles,
+<=2000 chars because /api/strategy/chat truncates each message) -> /api/strategy/chat (AI decides all params, spec
+validated by custom_spec) -> POST /api/strategy (saved STOPPED; user starts it in My Strategies; paper unless Live switch).
+need_info/unsupported/errors shown in the chat, nothing saved. Chart.jsx passes market + interval to AiChat.
+Backend unchanged. Check: scratch node test (length 1927 for a sample) passed; vite build OK. Not committed.
+
+## 2026-12-22 — AI analysis now reads the chart's 🔮 prediction
+src/AiChat.jsx: new predictionContext(drawings); Analyze and Ask/Send append it to the candle text
+(bias, confidence, summary, predicted path time,price, invalidation, levels, trade) plus an instruction to
+compare latest candles with it. Empty when the symbol has no prediction (requests unchanged).
+src/Chart.jsx: passes getPrediction (this symbol's fromPredict drawings) to AiChat.
+Check: node scratch test of predictionContext passed; vite build OK. Backend unchanged. Not committed.
+
+## 2026-12-22 ~09:55 — FIXED BUY-mode sell_signal never placing a PE (user: "do item 1")
+Uncommitted on data_cache. SmartApi/storesupportzone.py:2793 called pe_format with 9 args (takes 7) ->
+TypeError every time a plain sell_signal fired in BUY mode (EMA-resistance PE entries were unaffected).
+Now pe_format(petoken,symbol,interwal,level,itemclose,df,'sell_signal') like its siblings.
+New SmartApi/test_call_arity.py: AST scan of the bot files for wrong positional arg counts to their own
+functions (passes now; fails on HEAD's storesupportzone.py at :2793). Only one such call existed.
+Today's "no trade" was the stop-loss COUNT limit (stop_loss 2, two losing PE trades 09:32/09:36), not this bug;
+user raised it to 3 at 09:50:56. Strategy bot restarted 09:54 (user approved; same admin-restart steps, log appended), pidfile 60476, cycling, no errors.
+Not fixed (cosmetic): SELL-mode entries are all labelled 'buy_signal' in prompts.
+
+## 2026-12-21 ~12:35 — Exit button now works for open SELLs (trading panel + chart Pending order)
+(Earlier fixes today were committed by the user at 12:26 "update" in both repos.) Uncommitted:
+- Cause: webviewdataapi /api/exit_order only looked for longs (lotsize > 0) -> every Exit on a hedged sell = 404.
+- Fix: for an open short it sets that storeorder entry's orderterm = 0 and returns {queued: true}; store_exit's
+  existing "exit requested" path closes short + hedge (paper legs / live live_exit_short) on its next tick.
+  store_exit.storeorderbook no longer overwrites orderterm 0 with the per-tick 'hold' (it did, so that path never
+  fired). Chart.jsx toast shows the queued message. Longs unchanged (immediate exit).
+- Restarted chetan webviewdataapi (4100) + store_exit (pidfile 46028), same steps as before.
+- Not exercised end to end: did not press Exit on the user's open paper sells (user's call).
+  Known race (ponytail): the exit bot's own storeorder save can land between our load/save -> click again.
+
 ## 2026-12-21 ~12:20 — chart Pending order box shows each leg of a hedged sell
 Uncommitted on data_cache. store_exit.storeorderbook(..., legs=None) + sell_legs(): hold/paper-exit/live-exit
 save [{side, symbol, qty, entry, ltp, pnl}] for short + hedge in storeorder (auto_trade.json) -> passes through

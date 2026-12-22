@@ -35,12 +35,23 @@ const storeKey = () => `strategyChat:${localStorage.getItem('actingAs') || ''}`
 
 const legRight = (l, s) => ((l.right === 'signal') === (s === 'long') ? 'CE' : 'PE')
 
+const specSide = (spec, s) => (spec.legs ? spec.legs.map((l) => `${l.action.toUpperCase()} ${l.strike} ${legRight(l, s)}`).join(' + ')
+  : spec.instrument !== 'option' ? (s === 'long' ? 'BUY' : 'SELL')
+  : spec.option_action === 'sell' ? (s === 'long' ? `SELL ${spec.strike} PE` : `SELL ${spec.strike} CE`) : (s === 'long' ? `BUY ${spec.strike} CE` : `BUY ${spec.strike} PE`))
+
+// One-line "what it does" for the strategy cards, built from the saved spec (works for every strategy, no AI call).
+export const specSummary = (spec) => {
+  const cur = spec.market === 'india' ? '₹' : '$'
+  const sides = ['long', 'short'].filter((x) => spec[`entry_${x}`])
+    .map((x) => `${specSide(spec, x)} when ${rules(spec[`entry_${x}`])}`).join('; ')
+  return `${sides}. SL ${risk(spec.stoploss, cur)}, target ${risk(spec.target, cur)}${spec.trailing ? ', trailing SL' : ''}` +
+    `${spec.exit_on_opposite ? ', exits on opposite signal' : ''}. Max ${spec.max_trades_per_day} trades/day.`
+}
+
 function SpecView({ spec }) {
   const cur = spec.market === 'india' ? '₹' : '$'
   const pnlBasis = spec.legs && spec.stoploss?.type === 'money'
-  const side = (s) => (spec.legs ? spec.legs.map((l) => `${l.action.toUpperCase()} ${l.strike} ${legRight(l, s)}`).join(' + ')
-    : spec.instrument === 'future' ? (s === 'long' ? 'BUY future' : 'SELL future')
-    : spec.option_action === 'sell' ? (s === 'long' ? `SELL ${spec.strike} PE` : `SELL ${spec.strike} CE`) : (s === 'long' ? `BUY ${spec.strike} CE` : `BUY ${spec.strike} PE`))
+  const side = (s) => (spec.instrument === 'future' && !spec.legs ? `${specSide(spec, s)} future` : specSide(spec, s))
   const row = (k, v) => <div style={{ display: 'grid', gridTemplateColumns: '120px 1fr', gap: 8, padding: '5px 0', borderBottom: `1px solid ${C.line}`, fontSize: 13 }}>
     <span style={{ color: C.dim }}>{k}</span><span>{v}</span></div>
   return <div>
@@ -226,6 +237,7 @@ function StrategyCard({ s, busy, onEdit, onDelete, onStart, onStop, onLive, onBa
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{s.name}</div>
         <div style={{ color: C.dim, fontSize: 11 }}>{s.spec.symbol} {s.spec.instrument} · {s.spec.timeframe} · updated {s.updated}</div>
+        <div style={{ color: C.text, fontSize: 12, marginTop: 3, lineHeight: 1.35 }}>{specSummary(s.spec)}</div>
       </div>
       <span style={{ fontSize: 10, fontWeight: 700, color: col, border: `1px solid ${col}`, borderRadius: 10, padding: '1px 8px', whiteSpace: 'nowrap' }}>
         {s.status === 'running' && <span className="pulse-dot" style={{ display: 'inline-block', width: 6, height: 6, borderRadius: 3, background: C.up, marginRight: 4 }} />}{s.live ? label.replace(' · PAPER', '') : label}</span>

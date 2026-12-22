@@ -9,6 +9,35 @@ export function candleContext(symbol, candles) {
     : ''
 }
 
+// The chart's 🔮 Predict drawings for this symbol (type ai-predict / sr / ai-trade, fromPredict) as
+// text, so Analyze/Ask see the prediction as exact numbers and not only as lines in the screenshot.
+export function predictionContext(drawings) {
+  const p = drawings.find((d) => d.type === 'ai-predict')
+  if (!p) return ''
+  const levels = drawings.filter((d) => d.type === 'sr').map((d) => `${d.label.replace('🔮 ', '')} ${d.price}`)
+  const t = drawings.find((d) => d.type === 'ai-trade')
+  return `\n\nEarlier 🔮 prediction on this chart (made ${p.at}; the dashed line right of the last candle in the screenshot):` +
+    `\nBias: ${p.bias}, confidence: ${p.confidence}` + (p.summary ? `\nSummary: ${p.summary}` : '') +
+    `\nPredicted path (time,price): ${p.path.slice(1).map((x) => `${x.time},${x.value}`).join(';')}` +
+    (p.invalidation != null ? `\nInvalid if price reaches: ${p.invalidation}` : '') +
+    (levels.length ? `\nPredicted levels: ${levels.join('; ')}` : '') +
+    (t ? `\nPredicted trade: entry ${t.entry ?? '-'}, target ${t.target ?? '-'}, stoploss ${t.stoploss ?? '-'}` : '') +
+    `\nCompare the latest candles with this prediction: say whether price is following it, and whether you agree.`
+}
+
+// One message for /api/strategy/chat asking the AI to decide every parameter itself from the chart's
+// prediction (or, without one, from the candles). Instructions first: the endpoint keeps only 2000 chars.
+export function strategyRequest(market, symbol, interval, prediction, candles) {
+  return `Build a complete strategy from this chart's AI view and decide ALL parameters yourself. Do not ask me ` +
+    `questions: return status "ready" with the full spec. Market: ${market}, chart symbol: ${symbol} (map it to the ` +
+    `supported symbol). Chart timeframe ${interval} (use the nearest supported one). Direction from the prediction's bias ` +
+    `(bullish = long, bearish = short, neutral = both). Entry rules: concrete indicator conditions that catch the predicted ` +
+    `move (e.g. close crossing the predicted entry/levels, EMA or supertrend in the predicted direction). Options: buy ATM, ` +
+    `current expiry, quantity 1. Stoploss and target from the predicted stoploss/target (or ATR / rr if none), ` +
+    `max_trades_per_day 2. Name it "AI ${symbol.split(':').pop()} ${prediction ? 'prediction' : 'chart'}".` +
+    (prediction || '\n\nNo 🔮 prediction on the chart: base it on the candles below.') + candles
+}
+
 function formatAnalysis(data) {
   const levels = (data.levels || [])
     .slice().sort((a, b) => b.price - a.price)
@@ -37,7 +66,7 @@ function loadToday() {
   return {}
 }
 
-export default function AiChat({ symbol, getCandles, takeScreenshot, onAnalysis }) {
+export default function AiChat({ symbol, getCandles, takeScreenshot, onAnalysis, getPrediction = () => [], market = 'india', interval = '15m' }) {
   const [messages, setMessages] = useState(() => loadToday().messages || [])
   const [input, setInput] = useState('')
   const [busy, setBusy] = useState(false)
@@ -55,7 +84,7 @@ export default function AiChat({ symbol, getCandles, takeScreenshot, onAnalysis 
     setMessages(shown)
     setBusy(true)
     const image = takeScreenshot()
-    const context = candleContext(symbol, getCandles().slice(-50))
+    const context = candleContext(symbol, getCandles().slice(-50)) + predictionContext(getPrediction())
     try {
       const res = await apiFetch(`/api/ai/analyze`, {
         method: 'POST',
@@ -76,6 +105,43 @@ export default function AiChat({ symbol, getCandles, takeScreenshot, onAnalysis 
     setBusy(false)
   }
 
+  // 🧩 AI picks every parameter, the strategy builder validates it, and it is saved (stopped, paper) in My Strategies.
+  async function createStrategy() {
+    if (busy) return
+    const say = (content) => setMessages((m) => [...m, { role: 'assistant', content }])
+    setMessages((m) => [...m, { role: 'user', content: '🧩 Create strategy from ' + (getPrediction().length ? 'the 🔮 prediction' : 'this chart') }])
+    setBusy(true)
+    try {
+      const content = strategyRequest(market, symbol, interval, predictionContext(getPrediction()),
+        candleContext(symbol, getCandles().slice(-15)))
+      const res = await apiFetch('/api/strategy/chat', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messages: [{ role: 'user', content }] }),
+      })
+      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).detail || `HTTP ${res.status}`)
+      const text = await res.text()  // ndjson; only the final answer/error matters here
+      let answer = null, err = null
+      for (const ln of text.split('\n').filter(Boolean)) {
+        const { t, v } = JSON.parse(ln)
+        if (t === 'answer') answer = v
+        else if (t === 'error') err = v
+      }
+      if (err || !answer) throw new Error(err || 'AI returned no answer')
+      if (answer.status !== 'ready' || !answer.spec) { say(`Strategy not created: ${answer.message}`); return }
+      const saveRes = await apiFetch('/api/strategy', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ spec: answer.spec }),
+      })
+      const d = await saveRes.json()
+      if (!saveRes.ok) throw new Error(d.detail || `HTTP ${saveRes.status}`)
+      say(`✅ Saved "${d.strategy.name}" in My Strategies (stopped). Check it there, then press Start; ` +
+        `it runs in paper mode unless you turn its Live switch on.\n\n${answer.message}`)
+    } catch (e) {
+      say(`Strategy not created: ${e.message || 'could not reach server'}`)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function send(withScreenshot) {
     const text = input.trim() || (withScreenshot ? 'Analyze this chart and suggest a strategy with entry, target and stoploss levels.' : '')
     if (!text || busy) return
@@ -85,7 +151,7 @@ export default function AiChat({ symbol, getCandles, takeScreenshot, onAnalysis 
     setBusy(true)
 
     const image = withScreenshot ? takeScreenshot() : null
-    const context = candleContext(symbol, getCandles().slice(-50))
+    const context = candleContext(symbol, getCandles().slice(-50)) + predictionContext(getPrediction())
 
     try {
       const res = await apiFetch(`/api/ai/chat`, {
@@ -150,6 +216,14 @@ export default function AiChat({ symbol, getCandles, takeScreenshot, onAnalysis 
           style={{ background: '#2962ff', color: '#fff', border: '1px solid #2962ff', borderRadius: 4, padding: '6px 0', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
         >
           🎯 Mark levels & suggest trade
+        </button>
+        <button
+          onClick={createStrategy}
+          disabled={busy}
+          title="AI decides every parameter from the 🔮 prediction (or the chart) and saves it, stopped, in My Strategies"
+          style={{ background: '#2a2e39', color: '#d1d4dc', border: '1px solid #2a2e39', borderRadius: 4, padding: '6px 0', cursor: 'pointer', fontSize: 13 }}
+        >
+          🧩 Create strategy from prediction
         </button>
         <button
           onClick={() => send(true)}

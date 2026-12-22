@@ -709,8 +709,9 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
       // live price tick available yet for a brand-new contract), and this
       // button previously gave no feedback at all when that happened, so a
       // failed exit looked identical to a successful one: nothing changed.
+      // a hedged sell is closed by the exit bot a few seconds later (queued), not in this request
       pushToast(d.status === 'success'
-        ? `Exited: ${matchedOrder.symbol} @ ${d.exitPrice} (P/L ${fmtPnl(d.profit, market, matchedOrder.symbol)})`
+        ? (d.queued ? `⏳ ${d.message}` : `Exited: ${matchedOrder.symbol} @ ${d.exitPrice} (P/L ${fmtPnl(d.profit, market, matchedOrder.symbol)})`)
         : `Exit failed: ${d.message}`)
     } catch {
       pushToast('Exit failed: could not reach order server')
@@ -1288,6 +1289,9 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
           getCandles={() => candlesRef.current}
           takeScreenshot={() => chartRef.current.takeScreenshot().toDataURL('image/png')}
           onAnalysis={addAiDrawings}
+          getPrediction={() => drawings.filter((d) => d.symbol === symbol && d.fromPredict)}
+          market={market}
+          interval={interval}
         />
         </FloatPanel>
       )}
