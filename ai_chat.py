@@ -539,7 +539,15 @@ PREDICT_SYSTEM = (
     '"invalidation": number, '
     '"levels": [{"price": number, "type": "support|resistance", "label": "short label"}], '
     '"trade": {"direction": "buy_ce|buy_pe|stay_out", "entry": number|null, "target": number|null, '
-    '"stoploss": number|null, "reason": "one sentence"}}'
+    '"stoploss": number|null, "reason": "one sentence"}, '
+    '"trendlines": [{"type": "support|resistance", "p1": {"time": unix, "price": number}, '
+    '"p2": {"time": unix, "price": number}}]} '
+    "Trendlines are OPTIONAL - an empty list is the normal answer. Add one only when the chart really shows a "
+    "trend (a clear series of higher lows / lower highs) or a trend is clearly forming and the line matters for "
+    "what happens next; never force one in a sideways/choppy market. At most 3. Anchor each on two real swing "
+    "points from the candle data, using those candles' exact time: support on swing LOWS (price = that candle's "
+    "low), resistance on swing HIGHS (its high), p1 older than p2, at least 5 bars apart, not closed through "
+    "since p1."
 )
 
 
@@ -559,6 +567,51 @@ def _market_notes(market, symbol):
     return f"\n\nMarket-state notes ({s.get('state', '?')}):\n" + "\n".join(f"- {w}" for w in s.get("why", [])) if s else ""
 
 
+def parse_candles(context):
+    """candleContext() text ('time,open,high,low,close;...') -> [(t, o, h, l, c)], oldest first."""
+    rows = []
+    for part in context.rsplit(":\n", 1)[-1].split(";"):
+        try:
+            t, o, h, l, c = (float(x) for x in part.split(","))
+            rows.append((int(t), o, h, l, c))
+        except ValueError:
+            continue
+    return rows
+
+
+def valid_trendlines(lines, candles):
+    """Keep only the AI's trendlines that hold on the real candles: both anchors on a real candle's
+    low (support) / high (resistance), 5+ bars apart, no close through the line from p1 to the last
+    candle. Anchors snap to the exact low/high. Tolerance = 0.3 x median candle range."""
+    if len(candles) < 10:
+        return []
+    ranges = sorted(h - l for _, _, h, l, _ in candles)
+    tol = max(ranges[len(ranges) // 2] * 0.3, candles[-1][4] * 0.0002)
+    index = {c[0]: i for i, c in enumerate(candles)}
+    out = []
+    for ln in lines if isinstance(lines, list) else []:
+        try:
+            kind, a, b = ln["type"], ln["p1"], ln["p2"]
+            i, j = index.get(int(a["time"])), index.get(int(b["time"]))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if kind not in ("support", "resistance") or i is None or j is None or j - i < 5:
+            continue
+        col = 3 if kind == "support" else 2  # low / high
+        y1, y2 = candles[i][col], candles[j][col]
+        if abs(y1 - (_num(a.get("price")) or 0)) > tol or abs(y2 - (_num(b.get("price")) or 0)) > tol:
+            continue  # anchor isn't on that candle's low/high: the AI made the point up
+        at = lambda k: y1 + (y2 - y1) * (k - i) / (j - i)  # by bar index, so gaps (night/weekend) don't bend it
+        sign = 1 if kind == "support" else -1
+        if any(sign * (candles[k][4] - at(k)) < -tol for k in range(i, len(candles))):
+            continue  # closed through the line: broken, not a trendline any more
+        touches = sum(abs(candles[k][col] - at(k)) <= tol for k in range(i, len(candles)))
+        slope = (y2 - y1) / (j - i)  # price per bar
+        out.append({"type": kind, "p1": {"time": candles[i][0], "price": y1}, "p2": {"time": candles[j][0], "price": y2},
+                    "slope": slope, "touches": touches, "now": at(len(candles) - 1)})
+    return out[:4]
+
+
 def parse_prediction(text):
     """Claude's reply -> checked prediction dict; raises ValueError if unusable."""
     p = json.loads(text[text.index("{"):text.rindex("}") + 1])
@@ -574,6 +627,7 @@ def parse_prediction(text):
         "invalidation": _num(p.get("invalidation")),
         "levels": [l for l in p.get("levels") or [] if _num(l.get("price")) and l.get("type") in ("support", "resistance")],
         "trade": p.get("trade") if isinstance(p.get("trade"), dict) else None,
+        "trendlines": p.get("trendlines") or [],
     }
 
 
@@ -588,6 +642,8 @@ def ai_predict(payload: dict = Body(...), user=Depends(auth.get_current_user)):
               f"{_market_notes(payload.get('market'), symbol)}")
     text = ask_claude(user, prompt, PREDICT_SYSTEM, payload.get("image"))
     try:
-        return {"success": True, **parse_prediction(text)}
+        p = parse_prediction(text)
+        p["trendlines"] = valid_trendlines(p["trendlines"], parse_candles(context))
+        return {"success": True, **p}
     except (ValueError, KeyError, TypeError):
         raise HTTPException(502, "Claude returned an unusable prediction")

@@ -406,7 +406,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
           })
         } else if (d.type === 'trend') {
           const line = chart.addSeries(LineSeries, {
-            color: '#2196f3', lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
+            color: d.color || '#2196f3', lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false,
           })
           line.setData([{ time: d.p1.time, value: d.p1.price }, { time: d.p2.time, value: d.p2.price }])
           trendSeriesRef.current[d.id] = line
@@ -728,6 +728,11 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
   // instead of re-deriving it from a second config fetch.
   async function placeOrder(direction) {
     if (tradeBusy) return
+    if (sellMode) {
+      const sellRight = chartContract ? (chartContract.right === 'C' ? 'CE' : 'PE') : direction === 'buy_ce' ? 'PE' : 'CE'
+      const what = chartContract ? `${chartContract.underlying} ${chartContract.strike} ${sellRight}` : `${rawSymbol} ${sellRight}`
+      if (!confirm(`Sell mode: SELL ${what} + hedge BUY ${sellRight} 1000 pts further out (like the bot)?\n\n${indiaCfg.withmoney ? '💰 REAL MONEY ("With money" is on)' : '📝 Paper trade ("With money" is off)'}`)) return
+    }
     setTradeBusy(true)
     try {
       const isOption = !!chartContract && TRADEABLE_UNDERLYINGS.includes(chartContract.underlying)
@@ -741,7 +746,9 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
       })
       const d = await res.json()
       pushToast((d.status === 'success'
-        ? `${d.orderId === 1 ? '📝 paper' : '💰 live'} order placed: ${d.symbol} x${d.lotsize} @ ${d.ltp}`
+        ? d.side === 'sell'
+          ? `${d.orderId === 1 ? '📝 paper' : '💰 live'} SELL ${d.symbol} x${d.lotsize} @ ${d.ltp} + hedge ${d.hedge} @ ${d.hedge_ltp}`
+          : `${d.orderId === 1 ? '📝 paper' : '💰 live'} order placed: ${d.symbol} x${d.lotsize} @ ${d.ltp}`
         : `Order failed: ${d.message}`) + timingText(d.timing))
       if (d.status === 'success') loadPendingOrders()
     } catch {
@@ -761,7 +768,8 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
       })
       const d = await res.json()
       pushToast(d.status === 'success'
-        ? `${d.orderId === 1 ? '📝 paper' : '💰 live'} exit: ${d.symbol} @ ${d.exitPrice} (P/L ${fmtPnl(d.profit, market, d.symbol)})`
+        ? d.queued ? `⏳ ${d.message}`
+        : `${d.orderId === 1 ? '📝 paper' : '💰 live'} exit: ${d.symbol} @ ${d.exitPrice} (P/L ${fmtPnl(d.profit, market, d.symbol)})`
         : `Exit failed: ${d.message}`)
       if (d.status === 'success') loadPendingOrders()
     } catch {
@@ -779,6 +787,21 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
       .then((d) => setCryptoCfg({ instrument: d.instrument || 'options', withmoney: !!d.form_data?.withmoney }))
       .catch(() => setCryptoCfg(null))
   }, [market, symbol])  // re-read on chart change, so a new "Trade in" shows without a reload
+
+  // India: saved "Buy / Sell" mode + With money. SELL -> Buy CE / Buy PE place the bot's hedged
+  // sell instead (ai_order_service decides from its own saved config; this only labels/confirms).
+  const [indiaCfg, setIndiaCfg] = useState(null)
+  useEffect(() => {
+    if (market === 'crypto') return
+    apiFetch('/api/trading/dashboard').then((r) => r.json())
+      .then((d) => setIndiaCfg({ sell: String(d.form_data?.buy_or_sell || '').toUpperCase() === 'SELL', withmoney: !!d.form_data?.withmoney }))
+      .catch(() => setIndiaCfg(null))
+  }, [market, symbol])
+  const sellMode = market !== 'crypto' && !!indiaCfg?.sell
+  // bullish button -> sell PE, bearish -> sell CE; on an option chart: sell that contract
+  const btnText = (right, onContract) => sellMode
+    ? `Sell ${onContract ? right : right === 'CE' ? 'PE' : 'CE'} + hedge`
+    : `Buy ${right}`
 
   async function placeCryptoOrder(coin, direction) {
     if (tradeBusy || !cryptoCfg) return
@@ -866,6 +889,15 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
           color: l.type === 'support' ? '#26a69a' : '#ef5350', label: `🔮 ${l.label || l.type}` })),
         ...(t && t.direction !== 'stay_out' && (t.entry != null || t.target != null || t.stoploss != null)
           ? [{ id: id + 99, symbol: sym, fromPredict: true, type: 'ai-trade', entry: t.entry, target: t.target, stoploss: t.stoploss }] : []),
+        // trendlines the backend checked against the candles: from the first anchor, extended
+        // (slope per bar) through the prediction window
+        ...(p.trendlines || []).map((l, i) => {
+          const ahead = Math.max(...p.path.map((x) => x.bars_ahead))
+          return { id: id + 200 + i, symbol: sym, fromPredict: true, type: 'trend', p1: l.p1,
+            p2: { time: last.time + ahead * step, price: l.now + l.slope * ahead },
+            color: l.type === 'support' ? '#26a69a' : '#ef5350',
+            label: `🔮 ${l.type} trendline (${l.touches} touches)` }
+        }),
       ])
       // show the predicted bars: leave room right of the last candle
       chartRef.current?.timeScale().scrollToPosition(Math.max(...p.path.map((x) => x.bars_ahead)) + 3, false)
@@ -1064,7 +1096,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
                 disabled={tradeBusy}
                 style={{ background: '#26a69a', color: '#fff', border: '1px solid #26a69a', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
               >
-                {tradeBusy ? 'Sending…' : `Buy ${chartContract.right === 'C' ? 'CE' : 'PE'}`}
+                {tradeBusy ? 'Sending…' : btnText(chartContract.right === 'C' ? 'CE' : 'PE', true)}
               </button>
             )}
             {isIndexTradeable && (
@@ -1074,14 +1106,14 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
                   disabled={tradeBusy}
                   style={{ background: '#26a69a', color: '#fff', border: '1px solid #26a69a', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
                 >
-                  {tradeBusy ? 'Sending…' : 'Buy CE'}
+                  {tradeBusy ? 'Sending…' : btnText('CE')}
                 </button>
                 <button
                   onClick={() => placeOrder('buy_pe')}
                   disabled={tradeBusy}
                   style={{ background: '#26a69a', color: '#fff', border: '1px solid #26a69a', borderRadius: 4, padding: '4px 10px', cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
                 >
-                  {tradeBusy ? 'Sending…' : 'Buy PE'}
+                  {tradeBusy ? 'Sending…' : btnText('PE')}
                 </button>
               </>
             )}
@@ -1140,7 +1172,7 @@ export default function Chart({ jump, onJumpConsumed, market = 'india', defaultS
                       : d.type === 'ai-trade' ? `AI trade: ${d.direction}`
                       : d.type === 'fib' ? `Fib ${d.low.toFixed(2)}–${d.high.toFixed(2)}`
                       : d.type === 'ai-predict' ? `🔮 ${d.bias} (${d.confidence}) ${d.at}`
-                      : `Trend ${d.p1.price.toFixed(2)}→${d.p2.price.toFixed(2)}`}
+                      : `${d.label || 'Trend'} ${d.p1.price.toFixed(2)}→${d.p2.price.toFixed(2)}`}
                   </span>
                   <span
                     onClick={() => setDrawings((all) => all.filter((x) => x.id !== d.id))}

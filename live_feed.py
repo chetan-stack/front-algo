@@ -332,7 +332,20 @@ def _ensure_connected(loop=None):  # loop kept for old callers; each queue now c
             # clears RESUBSCRIBE_FLAG, so the new socket opens with NO subscriptions and
             # every token subscribed before it froze (2026-12-17 09:48: NIFTY stuck, newer
             # tokens fine). It lands here; re-send everything still wanted.
+            # That close_connection() also fired our on_close (_sws = None), so the reopened
+            # socket was forgotten: an orphan holding one of AngelOne's 3 connection slots
+            # while we opened another. 3 orphans -> every connect 429 "Connection Limit
+            # Exceeded", Live chart dead (2026-12-28). Adopt it, or close it if replaced.
+            global _sws
             if opened.is_set():
+                with _connect_lock:
+                    if _sws is None:
+                        _sws = sws
+                    adopted = _sws is sws
+                if not adopted:
+                    print("live feed reopened after being replaced, closing it")
+                    sws.close_connection()
+                    return
                 print("live feed reopened, re-subscribing")
                 _subscribe_all(sws)
             opened.set()

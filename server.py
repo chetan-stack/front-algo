@@ -1222,7 +1222,8 @@ def _fetch_angel(symbol: str, resolution: str, n_bars: int):
     if exch_seg is None:
         return None
     to_date = datetime.now()
-    from_date = to_date - timedelta(minutes=ANGEL_MINUTES[resolution] * n_bars * 2)
+    # x2 alone covers ~1 trading day of 1m bars: after a weekend/holiday the chart got 167, not 500.
+    from_date = to_date - max(timedelta(minutes=ANGEL_MINUTES[resolution] * n_bars * 2), timedelta(days=7))
     try:
         data = live_feed.get_historical_candles(
             exch_seg, token, angel_interval,
@@ -1685,11 +1686,13 @@ def trading_ai_enter_option_order(payload: dict = Body(...), user=Depends(get_ef
 # session (SmartApi/live_test.py in ai_order_service). Cancel can take ~25s (waits for
 # the exchange, sells back anything that filled), hence the long timeout.
 @app.post("/api/live-test/{action}")
-def live_test(action: str, payload: dict = Body(default={}), user=Depends(get_effective_user)):
+def live_test(action: str, payload: dict = Body(default={}), market: str = "india", user=Depends(get_effective_user)):
     if action not in ("check", "place", "status", "cancel"):
         raise HTTPException(404, "unknown action")
+    # market=crypto: DeltaEx, served by the account's crypto webviewdataapi (crypto/live_test_crypto.py)
+    base = crypto_api(user) if market == "crypto" else ai_order_api(user)
     try:
-        resp = requests.post(f"{ai_order_api(user)}/api/live-test/{action}", json=payload, timeout=60)
+        resp = requests.post(f"{base}/api/live-test/{action}", json=payload, timeout=60)
     except requests.RequestException as e:
         raise HTTPException(502, f"order service not reachable: {e}")
     try:

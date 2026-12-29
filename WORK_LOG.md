@@ -6,6 +6,68 @@ pending, so a new session can pick up without the old conversation.
 
 ---
 
+## 2026-12-29 ~11:15 — Today's charges/margin report (read-only) + finding
+chetan's 09:34 NIFTY 25400PE hedged sell (ordertoken 4495/4496) was LIVE (real AngelOne orders; withmoney was on then,
+off now). Closed at the broker outside the bot at 09:37:06 (both legs, market): broker P&L short +776.75, hedge -3.25;
+bot recorded 806 / 0 (exit price from LTP 58.7, broker fill 59.15). Broker positions flat now, SL order cancelled.
+The other 3 pairs today were paper. Scripts (scratch): charges.py, margin_today.py, positions_today.py.
+
+## 2026-12-29 ~09:55 — Chart order buttons place the bot's hedged sell in SELL mode
+SmartApi/ai_order_service.py: when saved buy_or_sell == SELL, ai_enter_order / ai_enter_option_order go to
+hedged_sell() (like storesupportzone.placeoptionsellorder): bullish (buy_ce) = SELL PE at spot-otm, bearish
+(buy_pe) = SELL CE at spot+otm, option chart = SELL that contract; hedge BUY same right 1000 pts further out
+(HEDGE_DISTANCE). Paper: hedge BUY then SELL, same ordertoken rows as the bot (hedge qty+, profit = short's
+token; short qty-, profit 0) + storeorder 'sell'/'hold' at entry. Live: hedged_margin -> entry_block_reason
+(SELL_HEDGED) -> live_trade.enter_hedged_short (hedge confirmed first) -> rows + record_short, same as
+live_hedged_sell. Qty = config lotsize x exchange lot for BOTH legs (the bot uses 1 exchange lot). One open
+sell per index. ai_exit_order: open short -> storeorder orderterm 0 (store_exit closes short + hedge).
+src/Chart.jsx: reads /api/trading/dashboard; SELL mode labels "Sell PE + hedge" / "Sell CE + hedge" (option
+chart: "Sell <right> + hedge"), confirm dialog (paper/REAL MONEY), toasts for sell + queued exit.
+Check: offline fake test (scratch, demo testuser copy) passed; vite build OK. Live path not exercised.
+Needs ai_order_service restart (all users). Not committed.
+
+## 2026-12-29 — 🔮 Predict also draws AI trendlines, checked against the candles
+ai_chat.py: PREDICT_SYSTEM asks for 0-4 trendlines (anchored on real swing lows/highs, exact candle time).
+valid_trendlines() keeps only lines that hold: both anchors within tol of that candle's low (support) / high
+(resistance), 5+ bars apart, no close through the line from p1 to the last candle; anchors snap to the real
+low/high; returns touches, slope/bar, line price now. tol = 0.3 x median candle range. parse_candles() reads
+the candleContext text. src/Chart.jsx: each valid line = 'trend' drawing (fromPredict, green/red, extended
+through the prediction window, cleared with the prediction); no toast when none (optional, 2026-12-29: prompt says empty list is normal, max 3). Check: test_trendlines.py
+passes; vite build OK. Backend restart needed for it to go live. Not tested with a real Claude reply. Not committed.
+
+## 2026-12-28 ~12:05 — FIXED Live chart dead: AngelOne 429 "Connection Limit Exceeded"
+live_feed.py on_open: the library's own reconnect calls close_connection() -> our on_close set _sws=None -> the
+reopened socket was forgotten (orphan holding 1 of AngelOne's 3 smart-stream slots) while we opened another. 3
+orphans since 09:06 -> every connect 429 (414x), chart fell back to polling. Now a reopened socket is adopted
+(if _sws is None) or closed (if replaced). Scratch fake-socket test passed.
+server.py _fetch_angel: lookback >= 7 days (1m chart got 167 bars, not 500, after the Christmas weekend).
+Backend restarted 12:04 (pid 14923, log appended): live NIFTY 112 ticks/12s, 0 x 429, 1m = 500 bars.
+Mistake: also killed pid 4849 (`npm run dev` wrapper); vite 4863 survived and still serves 5173. .runpids updated.
+Not committed.
+
+## 2026-12-22 ~20:20 — Crypto strategy: honest room alert + log noise cut
+SmartApi/crypto/stetergy.py:
+1. The "trend is X or ce/pe diff is not greater than 20 points" Telegram alert (4 copies, sent every 30s scan) is now
+   room_alert(): "<coin> <signal>: entry skipped - only R room to the next level, needs N = room_atr x ATR A. Close C",
+   once per coin+signal per candle. The 8 checkleveldiff lines keep their logic, only capture the distance (room :=).
+2. Removed per-scan dumps: whole DataFrame (determine_target), whole candle row Series, settings dict (storetrend),
+   get_trade_signal dict (now one line "<coin>: signal X @ close - message"), product dict (now symbol), filler prints.
+   Log ~700 -> ~100 lines/min.
+Checks: crypto/test_room_alert.py (new) and test_call_arity.py pass. Crypto strategy restarted 20:18 (pid 90599, log
+appended, paper mode, no open positions), no errors. Not committed.
+
+## 2026-12-22 ~19:30 — Live Test tab: Delta Exchange
+New SmartApi/crypto/live_test_crypto.py (registered in crypto/webviewdataapi.py): check (signed GET /v2/wallet/balances
++ public IP), place (1 contract BTCUSD/ETHUSD perpetual, post-only LIMIT BUY pct% below mark, capped 4.5% because
+DeltaEx price band is 5%), status, cancel (DELETE /v2/orders; filled part closed with reduce-only market sell).
+server.py /api/live-test/{action} takes ?market=crypto -> crypto_api(user). src/LiveTest.jsx: AngelOne / Delta
+Exchange switch, coin + % fields, $ amounts. Self-check `python live_test_crypto.py` passed; vite build OK.
+Restarted chetan crypto webviewdataapi (port 4101, log appended) and backend server.py (pid 87949, log appended).
+Other users' crypto services get the route on their next restart.
+FINDING: real check on chetan's keys -> 401 ip_not_whitelisted_for_api_key (client_ip 103.87.51.181). Real-money
+DeltaEx orders from this machine fail until that IP is whitelisted on the DeltaEx API key (crypto withmoney is off now).
+No test order placed. Not committed.
+
 ## 2026-12-22 — My Strategies: one-line description on each card
 src/StrategyBuilder.jsx: specSummary(spec) built from the saved spec with the existing rules()/risk() helpers
 (entries per side, SL, target, trailing, opposite exit, max trades/day), shown under each card's name. SpecView's
